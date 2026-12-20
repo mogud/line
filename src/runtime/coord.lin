@@ -1,0 +1,157 @@
+//! Pluggable distributed coordinator interface for Line runtime.
+//!
+//! Provides shard leader leases, online player route directory, single-use
+//! entry tickets, and scene host capacity registration. All expirations use
+//! relative TTLs in milliseconds (`ttlMs`) to avoid cross-host clock skew.
+
+import line.core
+
+/// Active route entry mapping an online player to their current shard & session.
+pub struct PlayerRoute {
+	pub playerId: I64
+	pub shardId: I64
+	pub sessionId: I64
+	pub gatewayAddr: String
+}
+
+/// Single-use login or scene entry ticket stored with a relative TTL.
+pub struct TicketRecord {
+	pub token: String
+	pub kind: String
+	pub playerId: I64
+	pub targetId: I64
+	pub targetAddr: String
+	pub meta: String
+}
+
+/// Live capacity and endpoint descriptor for a SceneHost instance.
+pub struct SceneHostInfo {
+	pub hostId: String
+	pub advertiseAddr: String
+	pub controlAddr: String
+	pub activeRooms: I64
+	pub maxRooms: I64
+	pub draining: Bool
+}
+
+/// Pluggable coordination backend implemented by adapters (`memory`, `redis`, etc.).
+pub struct Coordinator {
+	/// Attempts to acquire the exclusive lease for `shardId` under `ownerId` for `ttlMs`.
+	/// Returns `true` if acquired (or already owned by `ownerId`), `false` if held by another owner.
+	pub acquireLease: (I64, String, I64) -> Bool ! core.Error
+
+	/// Renews the lease for `shardId` ONLY if currently owned by `ownerId`.
+	/// Returns `true` if renewed, `false` if lost or expired.
+	pub renewLease: (I64, String, I64) -> Bool ! core.Error
+
+	/// Releases the lease for `shardId` ONLY if currently owned by `ownerId`.
+	pub releaseLease: (I64, String) -> Unit ! core.Error
+
+	/// Registers or updates the online presence route for `playerId` with relative `ttlMs`.
+	pub bindRoute: (I64, PlayerRoute, I64) -> Unit ! core.Error
+
+	/// Looks up the active presence route for `playerId`, or `.None` if offline/expired.
+	pub lookupRoute: (I64) -> ?PlayerRoute ! core.Error
+
+	/// Removes the route for `playerId` ONLY if its stored `sessionId` matches.
+	/// Prevents a replaced/kicked session from clearing a newer session's route.
+	pub detachRoute: (I64, I64) -> Unit ! core.Error
+
+	/// Stores a single-use ticket with relative `ttlMs`.
+	pub issueTicket: (TicketRecord, I64) -> Unit ! core.Error
+
+	/// Atomically consumes and returns the ticket for `token`, or `.None` if missing/expired/used.
+	pub redeemTicket: (String) -> ?TicketRecord ! core.Error
+
+	/// Upserts a SceneHost's live capacity record with relative `ttlMs`.
+	pub registerHost: (SceneHostInfo, I64) -> Unit ! core.Error
+
+	/// Lists all non-expired SceneHosts currently registered.
+	pub listHosts: () -> List[SceneHostInfo] ! core.Error
+
+	/// Explicitly removes a SceneHost record (e.g. during graceful shutdown).
+	pub removeHost: (String) -> Unit ! core.Error
+
+	/// Releases underlying client resources cleanly on shutdown.
+	pub close: () -> Unit
+}
+
+def Coordinator {
+	pub fun AcquireLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		if shardId <= 0 || ownerId.Len() == 0 || ttlMs < 1 {
+			return .Err(core.Error.Invalid("lease", "shardId > 0, non-empty ownerId, ttlMs >= 1 required"))
+		}
+		self.acquireLease(shardId, ownerId, ttlMs)
+	}
+
+	pub fun RenewLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		if shardId <= 0 || ownerId.Len() == 0 || ttlMs < 1 {
+			return .Err(core.Error.Invalid("lease", "shardId > 0, non-empty ownerId, ttlMs >= 1 required"))
+		}
+		self.renewLease(shardId, ownerId, ttlMs)
+	}
+
+	pub fun ReleaseLease(self, shardId: I64, ownerId: String) -> Unit ! core.Error {
+		if shardId <= 0 || ownerId.Len() == 0 {
+			return .Err(core.Error.Invalid("lease", "shardId > 0 and non-empty ownerId required"))
+		}
+		self.releaseLease(shardId, ownerId)
+	}
+
+	pub fun BindRoute(self, playerId: I64, route: PlayerRoute, ttlMs: I64) -> Unit ! core.Error {
+		if playerId <= 0 || route.sessionId <= 0 || ttlMs < 1 {
+			return .Err(core.Error.Invalid("route", "playerId > 0, sessionId > 0, ttlMs >= 1 required"))
+		}
+		self.bindRoute(playerId, route, ttlMs)
+	}
+
+	pub fun LookupRoute(self, playerId: I64) -> ?PlayerRoute ! core.Error {
+		if playerId <= 0 {
+			return .Err(core.Error.Invalid("route", "playerId must be > 0"))
+		}
+		self.lookupRoute(playerId)
+	}
+
+	pub fun DetachRoute(self, playerId: I64, sessionId: I64) -> Unit ! core.Error {
+		if playerId <= 0 || sessionId <= 0 {
+			return .Err(core.Error.Invalid("route", "playerId > 0 and sessionId > 0 required"))
+		}
+		self.detachRoute(playerId, sessionId)
+	}
+
+	pub fun IssueTicket(self, ticket: TicketRecord, ttlMs: I64) -> Unit ! core.Error {
+		if ticket.token.Len() == 0 || ticket.playerId <= 0 || ttlMs < 1 {
+			return .Err(core.Error.Invalid("ticket", "non-empty token, playerId > 0, ttlMs >= 1 required"))
+		}
+		self.issueTicket(ticket, ttlMs)
+	}
+
+	pub fun RedeemTicket(self, token: String) -> ?TicketRecord ! core.Error {
+		if token.Len() == 0 {
+			return .Err(core.Error.Invalid("ticket", "token must not be empty"))
+		}
+		self.redeemTicket(token)
+	}
+
+	pub fun RegisterHost(self, host: SceneHostInfo, ttlMs: I64) -> Unit ! core.Error {
+		if host.hostId.Len() == 0 || host.advertiseAddr.Len() == 0 || host.maxRooms < 1 || ttlMs < 1 {
+			return .Err(core.Error.Invalid("host", "hostId, advertiseAddr, maxRooms >= 1, ttlMs >= 1 required"))
+		}
+		self.registerHost(host, ttlMs)
+	}
+
+	pub fun ListHosts(self) -> List[SceneHostInfo] ! core.Error {
+		self.listHosts()
+	}
+
+	pub fun RemoveHost(self, hostId: String) -> Unit ! core.Error {
+		if hostId.Len() == 0 {
+			return .Err(core.Error.Invalid("host", "hostId must not be empty"))
+		}
+		self.removeHost(hostId)
+	}
+
+	pub fun Close(self) {
+		self.close()
+	}
+}

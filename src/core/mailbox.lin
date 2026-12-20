@@ -1,0 +1,187 @@
+//! Bounded multi-key FIFO exclusive scheduler queue.
+//!
+//! A job is eligible to run only when EVERY one of its keys is at the head of
+//! its respective key queue. Unlike unbounded retry queues, retries are capped
+//! and draining can cancel unstarted jobs cleanly.
+
+pub struct Permit {
+	pub id: I64
+	pub attempt: I64
+	pub keys: List[String]
+}
+
+struct Entry {
+	id: I64
+	keys: List[String]
+	running: Bool
+	attempt: I64
+}
+
+pub struct Mailbox {
+	capacity: I64
+	maxKeys: I64
+	perKey: I64
+	nextId: I64
+	jobs: List[Entry]
+	counts: Map[String, I64]
+}
+
+def Mailbox {
+	pub fun New(capacity: I64, maxKeys: I64, perKey: I64) -> Mailbox {
+		let cap = if capacity < 1 { 128 } else { capacity }
+		let mk = if maxKeys < 1 { 8 } else { maxKeys }
+		let pk = if perKey < 1 { 32 } else { perKey }
+		Mailbox{
+			capacity: cap
+			maxKeys: mk
+			perKey: pk
+			nextId: 0
+			jobs: []
+			counts: [:]
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.jobs.Len()
+	}
+
+	pub fun Enqueue(var self, keys: List[String]) -> I64 ! Error {
+		if keys.Len() < 1 || keys.Len() > self.maxKeys {
+			return .Err(Error.Invalid("keys", "key count must be 1..maxKeys"))
+		}
+		if self.jobs.Len() >= self.capacity {
+			return .Err(Error.Busy("queue-full", "mailbox capacity reached"))
+		}
+		let seen: Set[String] = Set.New()
+		for k in keys {
+			if k.Len() == 0 {
+				return .Err(Error.Invalid("empty-key", "mailbox key must not be empty"))
+			}
+			if seen.Has(k) {
+				return .Err(Error.Invalid("duplicate-key", "duplicate key: " + k))
+			}
+			seen.Add(k)
+			let current = self.counts.Get(k) ?? 0
+			if current >= self.perKey {
+				return .Err(Error.Busy("key-overloaded", "key queue full: " + k))
+			}
+		}
+		self.nextId += 1
+		let id = self.nextId
+		for k in keys {
+			self.counts.Set(k, (self.counts.Get(k) ?? 0) + 1)
+		}
+		self.jobs.Push(Entry{
+			id: id
+			keys: keys
+			running: false
+			attempt: 0
+		})
+		.Ok(id)
+	}
+
+	/// Returns the next runnable job whose keys are all unblocked by earlier jobs.
+	pub fun Next(var self) -> ?Permit {
+		let blocked: Set[String] = Set.New()
+		var i = 0
+		for i < self.jobs.Len() {
+			var job = self.jobs[i]
+			var clear = !job.running
+			if clear {
+				for k in job.keys {
+					if blocked.Has(k) {
+						clear = false
+						break
+					}
+				}
+			}
+			for k in job.keys {
+				blocked.Add(k)
+			}
+			if clear {
+				job.running = true
+				job.attempt += 1
+				self.jobs[i] = job
+				return .Some(Permit{ id: job.id; attempt: job.attempt; keys: job.keys })
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Advances attempt for an in-flight job if `attempt < maxAttempts`.
+	/// Returns `.None` if stale permit or retry budget is exhausted.
+	pub fun Retry(var self, p: Permit, maxAttempts: I64) -> ?Permit {
+		var i = 0
+		for i < self.jobs.Len() {
+			var job = self.jobs[i]
+			if job.id == p.id {
+				if !job.running || job.attempt != p.attempt { return .None }
+				if job.attempt >= maxAttempts { return .None }
+				job.attempt += 1
+				self.jobs[i] = job
+				return .Some(Permit{ id: job.id; attempt: job.attempt; keys: job.keys })
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Removes a completed or terminally failed job and releases all its keys.
+	pub fun Resolve(var self, p: Permit) -> Bool {
+		var idx = -1
+		var i = 0
+		for i < self.jobs.Len() {
+			let job = self.jobs[i]
+			if job.id == p.id {
+				if !job.running || job.attempt != p.attempt { return false }
+				idx = i
+				break
+			}
+			i += 1
+		}
+		if idx < 0 { return false }
+		let removed = self.jobs[idx]
+		for k in removed.keys {
+			let next = (self.counts.Get(k) ?? 1) - 1
+			if next <= 0 {
+				_ = self.counts.Delete(k)
+			} else {
+				self.counts.Set(k, next)
+			}
+		}
+		let updated: List[Entry] = []
+		var j = 0
+		for j < self.jobs.Len() {
+			if j != idx {
+				updated.Push(self.jobs[j])
+			}
+			j += 1
+		}
+		self.jobs = updated
+		true
+	}
+
+	/// Cancels all queued (not yet running) jobs during shutdown drain and returns their IDs.
+	pub fun CancelQueued(var self) -> List[I64] {
+		let cancelled: List[I64] = []
+		let kept: List[Entry] = []
+		for job in self.jobs {
+			if job.running {
+				kept.Push(job)
+			} else {
+				cancelled.Push(job.id)
+				for k in job.keys {
+					let next = (self.counts.Get(k) ?? 1) - 1
+					if next <= 0 {
+						_ = self.counts.Delete(k)
+					} else {
+						self.counts.Set(k, next)
+					}
+				}
+			}
+		}
+		self.jobs = kept
+		cancelled
+	}
+}

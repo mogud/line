@@ -1,0 +1,661 @@
+//! Stateful in-game SceneHost running per-room `core.RoomEngine` coroutines.
+//!
+//! Responsibilities:
+//! 1. Registers live host capacity (`SceneHostInfo`) in `Coordinator` with relative TTL.
+//! 2. Manages relative-TTL room reservations (`Prepare`, `Activate`, `Release`).
+//! 3. Runs one isolated coroutine per active room driving `RoomEngine.Step(tickMs)`
+//!    and processing player bind/input/unbind events from a bounded channel.
+//! 4. Accepts multiplexed `transport.Link` streams from `SceneGateway`, redeeming
+//!    single-use scene tickets before binding players into rooms.
+//! 5. Reports `core.RoomOutcome` back to `Scheduler` with bounded exponential backoff
+//!    (NEVER dropping wins near a deadline; retries only `Retryable` errors).
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import line.transport
+import std.strings
+import std.sync
+import std.time
+
+/// Factory creating a business-specific `core.RoomEngine` for an activated reservation.
+pub type RoomFactory = (RoomReservation) -> core.RoomEngine ! core.Error
+
+/// Callback delivering a sealed `core.RoomOutcome` back to out-of-game logic (idempotent).
+pub type SettlementCallback = (core.RoomOutcome) -> Unit ! core.Error
+
+enum RoomCmd {
+	Bind(I64, transport.Stream, Channel[RoomBindReply])
+	Input(I64, I64, I64, String)
+	Unbind(I64, I64)
+	ForceSeal(String)
+}
+
+struct RoomBindReply {
+	ok: Bool
+	epoch: I64
+	snapshot: String
+	err: core.Error
+}
+
+struct PendingReservation {
+	res: RoomReservation
+	expiresAtNs: I64
+}
+
+struct ActiveRoom {
+	roomId: I64
+	cmdCh: Channel[RoomCmd]
+}
+
+struct BoundStream {
+	epoch: I64
+	stream: transport.Stream
+}
+
+struct SceneHostState {
+	draining: Bool
+	reservations: Map[I64, PendingReservation]
+	rooms: Map[I64, ActiveRoom]
+}
+
+/// Stateful SceneHost process runtime (StatefulSet role).
+pub struct SceneHost {
+	pub cfg: SceneHostConfig
+	pub health: HealthState
+	coord: Coordinator
+	factory: RoomFactory
+	onSettlement: SettlementCallback
+	server: transport.Server
+	mu: Mutex[SceneHostState]
+	stopping: ^atomic.Bool
+	stopHbCh: Channel[I64]
+	roomWg: sync.WaitGroup
+	hbWg: sync.WaitGroup
+}
+
+fun PruneExpiredReservationsLocked(st: ^SceneHostState, nowNs: I64) {
+	let expired: List[I64] = []
+	for rid in st.reservations.Keys() {
+		if let .Some(r) = st.reservations.Get(rid) {
+			if nowNs >= r.expiresAtNs {
+				expired.Push(rid)
+			}
+		}
+	}
+	for rid in expired {
+		_ = st.reservations.Delete(rid)
+	}
+}
+
+def SceneHost {
+	/// Starts a SceneHost listening for `transport.Link` connections from SceneGateways
+	/// and publishing periodic capacity heartbeats to `Coordinator`.
+	pub fun Start(cfg: SceneHostConfig, coord: Coordinator, factory: RoomFactory, onSettlement: SettlementCallback) -> SceneHost ! core.Error {
+		try cfg.Validate()
+		let srv = try transport.Server.Listen(transport.ServerOptions{
+			host: cfg.net.bindHost
+			port: cfg.net.bindPort
+			maxConns: 256
+			readTimeoutMs: 0
+			writeTimeoutMs: 10000
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		})
+		let host = SceneHost{
+			cfg: cfg
+			health: HealthState.New()
+			coord: coord
+			factory: factory
+			onSettlement: onSettlement
+			server: srv
+			mu: Mutex[SceneHostState].New(SceneHostState{ draining: false; reservations: [:]; rooms: [:] })
+			stopping: box atomic.Bool.New(false)
+			stopHbCh: Channel[I64].New(1)
+			roomWg: sync.WaitGroup.New()
+			hbWg: sync.WaitGroup.New()
+		}
+		// Register immediately in Coordinator so ScenePlacement sees this host right away.
+		if let .Err(e) = host.publishHostInfo(false) {
+			srv.CloseAll()
+			return .Err(e)
+		}
+		host.health.SetReady(true)
+
+		host.server.Start((conn) => { host.serveMuxLink(conn) })
+		host.hbWg.Add(1)
+		_ = spawn {
+			defer {
+				host.hbWg.Done()
+			}
+			host.heartbeatLoop()
+		}
+		.Ok(host)
+	}
+
+	pub fun Port(self) -> I64 {
+		self.server.Port()
+	}
+
+	pub fun AdvertiseAddr(self) -> String {
+		let advHost = if self.cfg.net.advertiseHost.Len() > 0 { self.cfg.net.advertiseHost } else { self.cfg.net.bindHost }
+		let advPort = if self.cfg.net.advertisePort > 0 { self.cfg.net.advertisePort } else { self.server.Port() }
+		advHost + ":" + advPort.ToString()
+	}
+
+	pub fun ActiveRoomCount(self) -> I64 {
+		let n = box 0
+		self.mu.With((st) => {
+			*n = st.rooms.Len()
+		})
+		*n
+	}
+
+	/// Returns an in-process `HostControlClient` bound to this `SceneHost`.
+	pub fun ControlClient(self) -> HostControlClient {
+		HostControlClient{
+			prepare: (_, res) => { self.Prepare(res) }
+			activate: (_, roomId) => { self.Activate(roomId) }
+			release: (_, roomId) => { self.Release(roomId) }
+		}
+	}
+
+	fun publishHostInfo(self, draining: Bool) -> Unit ! core.Error {
+		let count = box 0
+		self.mu.With((st) => {
+			*count = st.rooms.Len() + st.reservations.Len()
+		})
+		let addr = self.AdvertiseAddr()
+		self.coord.RegisterHost(SceneHostInfo{
+			hostId: self.cfg.hostId
+			advertiseAddr: addr
+			controlAddr: addr
+			activeRooms: *count
+			maxRooms: self.cfg.maxRooms
+			draining: draining
+		}, self.cfg.hostTtlMs)
+	}
+
+	fun heartbeatLoop(self) {
+		let stepMs = if self.cfg.heartbeatMs < 20 { 20 } else { self.cfg.heartbeatMs }
+		let sliceMs: I64 = 25
+		for !(*self.stopping).Load() {
+			var waited: I64 = 0
+			for waited < stepMs {
+				match self.stopHbCh.TryRecv() {
+					.Ok(_) => return
+					.Closed => return
+					.Empty => {}
+				}
+				if (*self.stopping).Load() { return }
+				let chunk = if stepMs - waited < sliceMs { stepMs - waited } else { sliceMs }
+				time.SleepMillis(chunk)
+				waited += chunk
+			}
+			if (*self.stopping).Load() { return }
+			let draining = self.health.IsDraining()
+			_ = self.publishHostInfo(draining)
+		}
+	}
+
+	/// Reserves a room slot on this host for a relative `res.ttlMs`.
+	pub fun Prepare(self, res: RoomReservation) -> Unit ! core.Error {
+		if res.roomId <= 0 || res.players.Len() == 0 {
+			return .Err(core.Error.Invalid("prepare", "roomId > 0 and non-empty players required"))
+		}
+		let ttl = if res.ttlMs > 0 { res.ttlMs } else { self.cfg.reservationTtlMs }
+		let nowNs = time.NowNanos()
+		let err = box Option[core.Error].None
+		self.mu.With((st) => {
+			PruneExpiredReservationsLocked(st, nowNs)
+			if st.draining {
+				*err = .Some(core.Error.Busy("draining", "scene host is draining"))
+				return
+			}
+			if st.reservations.Has(res.roomId) || st.rooms.Has(res.roomId) {
+				*err = .Some(core.Error.Invalid("room-exists", "room already reserved or active"))
+				return
+			}
+			if st.rooms.Len() + st.reservations.Len() >= self.cfg.maxRooms {
+				*err = .Some(core.Error.Busy("host-full", "scene host capacity reached"))
+				return
+			}
+			st.reservations.Set(res.roomId, PendingReservation{ res: res; expiresAtNs: nowNs + ttl * 1000000 })
+		})
+		match *err {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+
+	/// Activates a previously reserved room and spawns its dedicated `RoomEngine` coroutine.
+	pub fun Activate(self, roomId: I64) -> Unit ! core.Error {
+		let nowNs = time.NowNanos()
+		let pendingOpt = box Option[PendingReservation].None
+		let err = box Option[core.Error].None
+		self.mu.With((st) => {
+			PruneExpiredReservationsLocked(st, nowNs)
+			match st.reservations.Get(roomId) {
+				.Some(p) => {
+					*pendingOpt = .Some(p)
+					_ = st.reservations.Delete(roomId)
+				}
+				.None => {
+					*err = .Some(core.Error.Rejected("reservation-missing", "room reservation missing or expired"))
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		let pending = match *pendingOpt {
+			.Some(p) => p
+			.None => return .Err(core.Error.Rejected("reservation-missing", "room reservation missing"))
+		}
+
+		let engine = try self.factory(pending.res)
+		let cmdCh = Channel[RoomCmd].New(128)
+		let drainErr = box Option[core.Error].None
+		self.mu.With((st) => {
+			if st.draining || (*self.stopping).Load() {
+				*drainErr = .Some(core.Error.Busy("draining", "scene host is draining"))
+				return
+			}
+			st.rooms.Set(roomId, ActiveRoom{ roomId: roomId; cmdCh: cmdCh })
+			self.roomWg.Add(1)
+		})
+		if let .Some(e) = *drainErr {
+			return .Err(e)
+		}
+		_ = spawn {
+			defer {
+				self.roomWg.Done()
+			}
+			self.runRoomLoop(roomId, engine, cmdCh)
+		}
+		.Ok(.())
+	}
+
+	/// Releases an unactivated reservation.
+	pub fun Release(self, roomId: I64) -> Unit ! core.Error {
+		self.mu.With((st) => {
+			_ = st.reservations.Delete(roomId)
+		})
+		.Ok(.())
+	}
+
+	fun runRoomLoop(self, roomId: I64, initialEngine: core.RoomEngine, cmdCh: Channel[RoomCmd]) {
+		var engine = initialEngine
+		let tickMs = if engine.tickMs < 1 { 50 } else { engine.tickMs }
+		let streams: Map[I64, BoundStream] = [:]
+		var lastTickNs = time.NowNanos()
+
+		for !engine.IsSealed() {
+			if (*self.stopping).Load() {
+				_ = engine.Seal("host-drain", "")
+				break
+			}
+			// Drain all pending room commands non-blockingly before advancing tick.
+			var drained = 0
+			for drained < 64 && !engine.IsSealed() {
+				match cmdCh.TryRecv() {
+					.Ok(cmd) => {
+						drained += 1
+						match cmd {
+							.Bind(pid, stream, replyCh) => {
+								match engine.Bind(pid) {
+									.Ok(br) => {
+										// Close any previously bound stream for this player.
+										if let .Some(old) = streams.Get(pid) {
+											old.stream.CloseWithReason("replaced")
+										}
+										streams.Set(pid, BoundStream{ epoch: br.epoch; stream: stream })
+										_ = replyCh.TrySend(RoomBindReply{
+											ok: true
+											epoch: br.epoch
+											snapshot: br.snapshot
+											err: core.Error.Internal("none", "")
+										})
+									}
+									.Err(e) => {
+										_ = replyCh.TrySend(RoomBindReply{
+											ok: false
+											epoch: 0
+											snapshot: ""
+											err: e
+										})
+									}
+								}
+							}
+							.Input(pid, epoch, seq, payload) => {
+								match engine.Input(pid, epoch, seq, payload) {
+									.Ok(respOpt) => {
+										if let .Some(rep) = respOpt {
+											if let .Some(bs) = streams.Get(pid) {
+												if bs.epoch == epoch {
+													_ = bs.stream.Send("state\n" + seq.ToString() + "\n" + rep)
+												}
+											}
+										}
+									}
+									.Err(e) => {
+										if let .Some(bs) = streams.Get(pid) {
+											if bs.epoch == epoch {
+												_ = bs.stream.Send("err\n" + e.code + "\n" + e.message)
+											}
+										}
+									}
+								}
+							}
+							.Unbind(pid, epoch) => {
+								engine.Unbind(pid, epoch)
+								if let .Some(bs) = streams.Get(pid) {
+									if bs.epoch == epoch {
+										_ = streams.Delete(pid)
+									}
+								}
+							}
+							.ForceSeal(reason) => {
+								_ = engine.Seal(reason, "")
+							}
+						}
+					}
+					.Empty => break
+					.Closed => {
+						_ = engine.Seal("aborted", "")
+						break
+					}
+				}
+			}
+
+			if engine.IsSealed() { break }
+
+			let nowNs = time.NowNanos()
+			let elapsedMs = (nowNs - lastTickNs) / 1000000
+			if elapsedMs >= tickMs {
+				lastTickNs = nowNs
+				if let .Some(_) = engine.Step(elapsedMs) {
+					break
+				}
+			} else {
+				let waitMs = tickMs - elapsedMs
+				let sleepStep = if waitMs > 10 { 10 } else { waitMs }
+				time.SleepMillis(sleepStep)
+			}
+		}
+
+		let outcome = match engine.Outcome() {
+			.Some(o) => o
+			.None => engine.Seal("aborted", "")
+		}
+
+		// Remove room from active map and close cmdCh BEFORE draining so any
+		// racing servePlayerStream in RedeemTicket gets .Closed on TrySend and
+		// every already-queued Bind is drained and replied to cleanly.
+		self.mu.With((st) => {
+			_ = st.rooms.Delete(roomId)
+		})
+		var closeCmdCh = cmdCh
+		closeCmdCh.Close()
+		let sealedErr = core.Error.Rejected("room-sealed", "room already ended")
+		for true {
+			match cmdCh.TryRecv() {
+				.Ok(cmd) => {
+					match cmd {
+						.Bind(_, s, replyCh) => {
+							_ = replyCh.TrySend(RoomBindReply{
+								ok: false
+								epoch: 0
+								snapshot: ""
+								err: sealedErr
+							})
+							s.CloseWithReason("room-sealed")
+						}
+						_ => {}
+					}
+				}
+				.Empty => break
+				.Closed => break
+			}
+		}
+
+		// Notify all connected player streams that the room is sealed, then close them.
+		let sealedMsg = "sealed\n" + outcome.reason + "\n" + outcome.settlementPayload
+		for bs in streams.Values() {
+			_ = bs.stream.Send(sealedMsg)
+			bs.stream.CloseWithReason("room-sealed")
+		}
+
+		// Deliver RoomOutcome back to Scheduler with bounded exponential backoff
+		// (NEVER dropping wins near a deadline).
+		self.deliverSettlement(outcome)
+	}
+
+	fun deliverSettlement(self, outcome: core.RoomOutcome) {
+		var attempt: I64 = 1
+		var backoff = self.cfg.settlementBaseBackoffMs
+		for attempt <= self.cfg.settlementMaxAttempts {
+			match self.onSettlement(outcome) {
+				.Ok(_) => return
+				.Err(e) => {
+					if !e.IsRetryable() { return }
+					if attempt >= self.cfg.settlementMaxAttempts { return }
+					time.SleepMillis(backoff)
+					backoff *= 2
+					if backoff > 2000 {
+						backoff = 2000
+					}
+					attempt += 1
+				}
+			}
+		}
+	}
+
+	fun serveMuxLink(self, conn: transport.Conn) {
+		let link = transport.Link.NewServer(conn, transport.LinkOptions.Default())
+		defer {
+			link.Close()
+			link.Wait()
+		}
+		for !(*self.stopping).Load() && !link.IsClosed() {
+			let stream = match link.AcceptStream() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			_ = spawn { self.servePlayerStream(stream) }
+		}
+	}
+
+	fun servePlayerStream(self, stream: transport.Stream) {
+		defer {
+			stream.Close()
+		}
+		// Stream meta format: "<roomId>\n<playerId>\n<token>"
+		let metaParts = ParseThreeLines(stream.Meta())
+		let roomId = match I64.Parse(metaParts.a) {
+			.Some(v) => v
+			.None => {
+				_ = stream.Send("""
+					err
+					invalid-room
+					invalid roomId
+					""")
+				return
+			}
+		}
+		let playerId = match I64.Parse(metaParts.b) {
+			.Some(v) => v
+			.None => {
+				_ = stream.Send("""
+					err
+					invalid-player
+					invalid playerId
+					""")
+				return
+			}
+		}
+		let token = metaParts.c
+
+		// Verify room exists BEFORE redeeming the single-use scene ticket.
+		let cmdChOpt = box Option[Channel[RoomCmd]].None
+		self.mu.With((st) => {
+			if let .Some(r) = st.rooms.Get(roomId) {
+				*cmdChOpt = .Some(r.cmdCh)
+			}
+		})
+		let cmdCh = match *cmdChOpt {
+			.Some(ch) => ch
+			.None => {
+				_ = stream.Send("""
+					err
+					room-not-found
+					room is not active
+					""")
+				return
+			}
+		}
+
+		// Redeem single-use scene ticket.
+		let ticketOpt = match self.coord.RedeemTicket(token) {
+			.Ok(t) => t
+			.Err(e) => {
+				_ = stream.Send("err\n" + e.code + "\n" + e.message)
+				return
+			}
+		}
+		let ticket = match ticketOpt {
+			.Some(t) => t
+			.None => {
+				_ = stream.Send("""
+					err
+					invalid-ticket
+					scene ticket missing or already used
+					""")
+				return
+			}
+		}
+		if ticket.kind != "scene" || ticket.playerId != playerId || ticket.targetId != roomId {
+			_ = stream.Send("""
+				err
+				ticket-mismatch
+				scene ticket does not match player/room
+				""")
+			return
+		}
+
+		let bindReplyCh = Channel[RoomBindReply].New(1)
+		match cmdCh.TrySend(RoomCmd.Bind(playerId, stream, bindReplyCh)) {
+			.Ok => {}
+			_ => {
+				_ = stream.Send("""
+					err
+					room-busy
+					room command queue full
+					""")
+				return
+			}
+		}
+		let bindReply = match <-bindReplyCh {
+			.Some(r) => r
+			.None => return
+		}
+		if !bindReply.ok {
+			_ = stream.Send("err\n" + bindReply.err.code + "\n" + bindReply.err.message)
+			return
+		}
+		let bindEpoch = bindReply.epoch
+		defer {
+			_ = cmdCh.TrySend(RoomCmd.Unbind(playerId, bindEpoch))
+		}
+
+		if let .Err(_) = stream.Send("bound\n" + bindEpoch.ToString() + "\n" + bindReply.snapshot) {
+			return
+		}
+
+		// Process player input frames: "in\n<seq>\n<payload>"
+		for !stream.IsClosed() {
+			let msg = match stream.Recv() {
+				.Ok(m) => m
+				.Err(_) => return
+			}
+			let parts = ParseThreeLines(msg)
+			if parts.a != "in" {
+				_ = stream.Send("""
+					err
+					invalid-cmd
+					expected 'in' frame
+					""")
+				continue
+			}
+			let seq = match I64.Parse(parts.b) {
+				.Some(v) => v
+				.None => {
+					_ = stream.Send("""
+						err
+						invalid-seq
+						invalid sequence number
+						""")
+					continue
+				}
+			}
+			let payload = parts.c
+			match cmdCh.TrySend(RoomCmd.Input(playerId, bindEpoch, seq, payload)) {
+				.Ok => {}
+				_ => {
+					_ = stream.Send("""
+						err
+						room-busy
+						room command queue full
+						""")
+					continue
+				}
+			}
+		}
+	}
+
+	/// Gracefully drains this SceneHost: flips readiness false, advertises draining
+	/// in Coordinator, stops accepting new reservations, waits for active rooms and
+	/// pending settlements within `drainTimeoutMs`, closes server, and removes host.
+	pub fun Drain(self) {
+		if !(*self.stopping).CompareExchange(false, true) { return }
+		self.health.StartDrain()
+		let activeCmds: List[Channel[RoomCmd]] = []
+		self.mu.With((st) => {
+			st.draining = true
+			let emptyRes: Map[I64, PendingReservation] = [:]
+			st.reservations = emptyRes
+			for r in st.rooms.Values() {
+				activeCmds.Push(r.cmdCh)
+			}
+		})
+		_ = self.publishHostInfo(true)
+		_ = self.stopHbCh.TrySend(1)
+
+		// Force-seal any remaining active rooms so they settle and exit cleanly.
+		for ch in activeCmds {
+			_ = ch.TrySend(RoomCmd.ForceSeal("host-drain"))
+		}
+
+		// Wait for active rooms + pending settlements within drainTimeoutMs budget
+		// so listener close and RemoveHost always run before K8s SIGKILL.
+		let roomsDone = Channel[I64].New(1)
+		_ = spawn {
+			self.roomWg.Wait()
+			_ = roomsDone.TrySend(1)
+		}
+		let drainStartNs = time.NowNanos()
+		let drainBudgetNs = self.cfg.drainTimeoutMs * 1000000
+		for time.ElapsedNanos(drainStartNs) < drainBudgetNs {
+			match roomsDone.TryRecv() {
+				.Ok(_) => break
+				.Closed => break
+				.Empty => {}
+			}
+			time.SleepMillis(5)
+		}
+
+		self.server.CloseAll()
+		_ = self.coord.RemoveHost(self.cfg.hostId)
+		self.hbWg.Wait()
+	}
+}

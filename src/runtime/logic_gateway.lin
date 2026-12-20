@@ -1,0 +1,307 @@
+//! Stateless LogicGateway accepting client TCP connections and forwarding
+//! framed requests to a `Scheduler` (co-located in-process or over TCP).
+//!
+//! Wire framing (`core.Frame`):
+//! - `"login"` (`id = playerId`, `body = ticketToken` or `""` for trusted local login)
+//!   -> `"ok"` (`id = sessionId`, `body = "logged-in"`) or `"err"` (`body = "kind:code:msg"`)
+//! - `"cmd"` (`id = requestId`, `body = "<command>\n<body>"`)
+//!   -> `"ok"` (`id = requestId`, `body = receipt.reply`) or `"err"` (`id = requestId`, `body = "kind:code:msg"`)
+//! - `"ping"` (`id = seq`, `body = payload`) -> `"pong"` (`id = seq`, `body = payload`)
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import line.transport
+import std.strings
+
+pub struct HostPort {
+	pub host: String
+	pub port: I64
+}
+
+struct LinePair {
+	head: String
+	tail: String
+}
+
+struct LineTriple {
+	a: String
+	b: String
+	c: String
+}
+
+/// Splits `"head\ntail"` on the first newline (`\n`).
+fun SplitFirstLine(s: String) -> LinePair {
+	let idx = s.IndexOf("\n")
+	if idx < 0 { return LinePair{ head: s; tail: "" } }
+	LinePair{ head: s.Slice(0, idx); tail: s.Slice(idx + 1, s.Len()) }
+}
+
+/// Splits `"a\nb\nc"` on the first two newlines (`\n`).
+fun ParseThreeLines(s: String) -> LineTriple {
+	let i1 = s.IndexOf("\n")
+	if i1 < 0 { return LineTriple{ a: s; b: ""; c: "" } }
+	let a = s.Slice(0, i1)
+	let rest = s.Slice(i1 + 1, s.Len())
+	let i2 = rest.IndexOf("\n")
+	if i2 < 0 { return LineTriple{ a: a; b: rest; c: "" } }
+	LineTriple{ a: a; b: rest.Slice(0, i2); c: rest.Slice(i2 + 1, rest.Len()) }
+}
+
+/// Parses `"host:port"` into `HostPort`.
+pub fun ParseHostPort(addr: String) -> HostPort ! core.Error {
+	var idx: I64 = -1
+	var i = addr.Len() - 1
+	for i >= 0 {
+		if addr.ByteAt(i) == b':' {
+			idx = i
+			break
+		}
+		i -= 1
+	}
+	if idx <= 0 || idx + 1 >= addr.Len() {
+		return .Err(core.Error.Invalid("addr", "expected host:port, got: " + addr))
+	}
+	let host = addr.Slice(0, idx)
+	let portStr = addr.Slice(idx + 1, addr.Len())
+	match I64.Parse(portStr) {
+		.Some(p) => {
+			if p < 1 || p > 65535 {
+				return .Err(core.Error.Invalid("addr", "port out of range: " + portStr))
+			}
+			.Ok(HostPort{ host: host; port: p })
+		}
+		.None => .Err(core.Error.Invalid("addr", "invalid port: " + portStr))
+	}
+}
+
+fun FormatErrorBody(e: core.Error) -> String {
+	e.kind.ToString() + ":" + e.code + ":" + e.message
+}
+
+/// Multi-instance LogicGateway supporting both co-located in-process Scheduler
+/// mode and remote TCP upstream forwarding mode.
+pub struct LogicGateway {
+	pub cfg: GatewayConfig
+	pub health: HealthState
+	server: transport.Server
+	localSched: ?Scheduler
+	localCoord: ?Coordinator
+	stopping: ^atomic.Bool
+}
+
+def LogicGateway {
+	/// Starts a LogicGateway co-located in-process with `scheduler` (zero extra hop).
+	/// Automatically registers a drain hook so Scheduler lease loss / fencing closes
+	/// the gateway listener immediately.
+	pub fun StartLocal(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler) -> LogicGateway ! core.Error {
+		try cfg.Validate()
+		let srv = try transport.Server.Listen(transport.ServerOptions{
+			host: cfg.net.bindHost
+			port: cfg.net.bindPort
+			maxConns: cfg.maxConnections
+			readTimeoutMs: cfg.readTimeoutMs
+			writeTimeoutMs: cfg.writeTimeoutMs
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		})
+		let gw = LogicGateway{
+			cfg: cfg
+			health: HealthState.New()
+			server: srv
+			localSched: .Some(scheduler)
+			localCoord: .Some(coord)
+			stopping: box atomic.Bool.New(false)
+		}
+		gw.health.SetReady(true)
+		scheduler.RegisterDrainHook(() => { gw.Drain() })
+		gw.server.Start((conn) => { gw.serveLocalConn(conn, coord, scheduler) })
+		.Ok(gw)
+	}
+
+	/// Starts a stateless LogicGateway forwarding client frames to a remote
+	/// upstream address (`cfg.upstreamAddr` = `"host:port"`).
+	pub fun StartRemote(cfg: GatewayConfig) -> LogicGateway ! core.Error {
+		try cfg.Validate()
+		if cfg.upstreamAddr.Len() == 0 {
+			return .Err(core.Error.Invalid("gateway-config", "upstreamAddr is required in remote mode"))
+		}
+		_ = try ParseHostPort(cfg.upstreamAddr)
+		let srv = try transport.Server.Listen(transport.ServerOptions{
+			host: cfg.net.bindHost
+			port: cfg.net.bindPort
+			maxConns: cfg.maxConnections
+			readTimeoutMs: cfg.readTimeoutMs
+			writeTimeoutMs: cfg.writeTimeoutMs
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		})
+		let gw = LogicGateway{
+			cfg: cfg
+			health: HealthState.New()
+			server: srv
+			localSched: .None
+			localCoord: .None
+			stopping: box atomic.Bool.New(false)
+		}
+		gw.health.SetReady(true)
+		gw.server.Start((conn) => { gw.serveRemoteConn(conn) })
+		.Ok(gw)
+	}
+
+	pub fun Port(self) -> I64 {
+		self.server.Port()
+	}
+
+	pub fun ActiveConns(self) -> I64 {
+		self.server.ActiveConns()
+	}
+
+	fun serveLocalConn(self, conn: transport.Conn, coord: Coordinator, scheduler: Scheduler) {
+		var authedPlayerId: I64 = 0
+		var authedSessionId: I64 = 0
+		defer {
+			if authedPlayerId > 0 && authedSessionId > 0 {
+				scheduler.sessions.Logout(coord, authedPlayerId, authedSessionId)
+			}
+			conn.Close()
+		}
+
+		let advAddr = self.cfg.net.AdvertiseAddr()
+		for !(*self.stopping).Load() && !conn.IsClosed() {
+			let frame = match conn.ReadFrame() {
+				.Ok(f) => f
+				.Err(_) => return
+			}
+			if frame.kind == "ping" {
+				if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "pong"; id: frame.id; body: frame.body }) {
+					return
+				}
+				continue
+			}
+			if frame.kind == "login" {
+				let pid = frame.id
+				let loginRes = if frame.body.Len() > 0 { scheduler.sessions.LoginWithTicket(coord, pid, frame.body, advAddr, () => { conn.Close() }) } else { scheduler.sessions.InstallSession(coord, pid, advAddr, () => { conn.Close() }) }
+				match loginRes {
+					.Ok(handle) => {
+						authedPlayerId = handle.playerId
+						authedSessionId = handle.sessionId
+						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: handle.sessionId; body: "logged-in" }) {
+							return
+						}
+					}
+					.Err(e) => {
+						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "err"; id: 0; body: FormatErrorBody(e) }) {
+							return
+						}
+					}
+				}
+				continue
+			}
+			if frame.kind == "cmd" {
+				if authedPlayerId <= 0 {
+					if let .Err(_) = conn.WriteFrame(core.Frame{
+						kind: "err"
+						id: frame.id
+						body: FormatErrorBody(core.Error.Rejected("unauthenticated", "login required before sending commands"))
+					}) {
+						return
+					}
+					continue
+				}
+				let pair = SplitFirstLine(frame.body)
+				match scheduler.SubmitCommand(authedPlayerId, frame.id, pair.head, pair.tail) {
+					.Ok(receipt) => {
+						let replyFrame = if receipt.ok { core.Frame{ kind: "ok"; id: frame.id; body: receipt.reply } } else { core.Frame{
+							kind: "err"
+							id: frame.id
+							body: "rejected:" + receipt.errorCode + ":" + receipt.reply
+						} }
+						if let .Err(_) = conn.WriteFrame(replyFrame) {
+							return
+						}
+					}
+					.Err(e) => {
+						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "err"; id: frame.id; body: FormatErrorBody(e) }) {
+							return
+						}
+					}
+				}
+				continue
+			}
+			if let .Err(_) = conn.WriteFrame(core.Frame{
+				kind: "err"
+				id: frame.id
+				body: FormatErrorBody(core.Error.Invalid("unknown-frame", "unsupported frame kind: " + frame.kind))
+			}) {
+				return
+			}
+		}
+	}
+
+	fun serveRemoteConn(self, clientConn: transport.Conn) {
+		defer {
+			clientConn.Close()
+		}
+		let hp = match ParseHostPort(self.cfg.upstreamAddr) {
+			.Ok(v) => v
+			.Err(_) => return
+		}
+		let upstream = match transport.Conn.DialWithOptions(hp.host, hp.port, transport.ConnOptions{
+			readTimeoutMs: self.cfg.readTimeoutMs
+			writeTimeoutMs: self.cfg.writeTimeoutMs
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		}) {
+			.Ok(c) => c
+			.Err(e) => {
+				_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: 0; body: FormatErrorBody(e) })
+				return
+			}
+		}
+		defer {
+			upstream.Close()
+		}
+
+		let done = Channel[I64].New(2)
+		_ = spawn {
+			defer {
+				upstream.Close()
+				_ = done.TrySend(1)
+			}
+			for !(*self.stopping).Load() {
+				let f = match clientConn.ReadFrame() {
+					.Ok(frame) => frame
+					.Err(_) => return
+				}
+				if let .Err(_) = upstream.WriteFrame(f) {
+					return
+				}
+			}
+		}
+		_ = spawn {
+			defer {
+				clientConn.Close()
+				_ = done.TrySend(1)
+			}
+			for !(*self.stopping).Load() {
+				let f = match upstream.ReadFrame() {
+					.Ok(frame) => frame
+					.Err(_) => return
+				}
+				if let .Err(_) = clientConn.WriteFrame(f) {
+					return
+				}
+			}
+		}
+		_ = <-done
+		clientConn.Close()
+		upstream.Close()
+		_ = <-done
+	}
+
+	/// Flips readiness false immediately and closes the listener and active connections.
+	pub fun Drain(self) {
+		if !(*self.stopping).CompareExchange(false, true) { return }
+		self.health.StartDrain()
+		self.server.CloseAll()
+	}
+}

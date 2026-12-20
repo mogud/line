@@ -1,0 +1,560 @@
+//! Persistent length-prefixed TCP connection (`Conn`) and bounded `Server`.
+//!
+//! `Conn` keeps a persistent read buffer across frames so coalesced TCP packets
+//! and partial reads are handled cleanly without trailing-data loss. Reads and
+//! writes are independently serialized so full-duplex I/O never deadlocks.
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import std.net
+import std.strings
+import std.sync
+import std.time
+
+pub const DEFAULT_READ_CHUNK_BYTES: I64 = 8192
+pub const MIN_READ_CHUNK_BYTES: I64 = 1024
+pub const MAX_READ_CHUNK_BYTES: I64 = 65536
+pub const DEFAULT_MAX_CONNS: I64 = 1024
+
+pub struct ConnOptions {
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+	pub readChunkBytes: I64 = DEFAULT_READ_CHUNK_BYTES
+}
+
+def ConnOptions {
+	pub fun Default() -> ConnOptions {
+		ConnOptions{
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			readChunkBytes: DEFAULT_READ_CHUNK_BYTES
+		}
+	}
+}
+
+fun ClampChunkBytes(n: I64) -> I64 {
+	if n < MIN_READ_CHUNK_BYTES { return MIN_READ_CHUNK_BYTES }
+	if n > MAX_READ_CHUNK_BYTES { return MAX_READ_CHUNK_BYTES }
+	n
+}
+
+struct ReadState {
+	stream: net.TcpStream
+	buf: String
+	offset: I64
+	chunkBytes: I64
+	appliedTimeoutMs: I64
+}
+
+struct WriteState {
+	stream: net.TcpStream
+	appliedTimeoutMs: I64
+}
+
+/// Thread-safe, full-duplex, length-prefixed frame connection over TCP.
+///
+/// `Conn` is a lightweight shareable handle; `ReadFrame`, `WriteFrame`, and
+/// `Close` may be called concurrently from separate coroutines without data races.
+pub struct Conn {
+	readMu: Mutex[ReadState]
+	writeMu: Mutex[WriteState]
+	closeMu: Mutex[?net.TcpStream]
+	readTimeoutMs: ^atomic.I64
+	writeTimeoutMs: ^atomic.I64
+	closed: ^atomic.Bool
+	healthy: ^atomic.Bool
+}
+
+def Conn {
+	/// Connects to `host:port` using default connection options.
+	pub fun Dial(host: String, port: I64) -> Conn ! core.Error {
+		Conn.DialWithOptions(host, port, ConnOptions.Default())
+	}
+
+	/// Connects to `host:port` using explicit `ConnOptions`.
+	pub fun DialWithOptions(host: String, port: I64, opts: ConnOptions) -> Conn ! core.Error {
+		if host.Len() == 0 || port <= 0 || port > 65535 {
+			return .Err(core.Error.Invalid("dial-addr", "invalid host or port"))
+		}
+		let ip = match net.ResolveHost(host) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(core.Error.Retryable("resolve", "resolve host failed: " + e))
+		}
+		let stream = match net.TcpStream.Connect(ip, port) {
+			.Ok(s) => s
+			.Err(e) => return .Err(core.Error.Retryable("connect", "tcp connect failed: " + e))
+		}
+		.Ok(Conn.FromStream(stream, opts))
+	}
+
+	/// Wraps an already-connected `net.TcpStream` in a buffered `Conn`.
+	pub fun FromStream(stream: net.TcpStream, opts: ConnOptions) -> Conn {
+		let rMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 0 }
+		let wMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 0 }
+		let chunk = ClampChunkBytes(opts.readChunkBytes)
+
+		var rStream = stream
+		rStream.SetReadTimeoutMs(rMs)
+		var wStream = stream
+		wStream.SetWriteTimeoutMs(wMs)
+
+		let rState = ReadState{
+			stream: rStream
+			buf: ""
+			offset: 0
+			chunkBytes: chunk
+			appliedTimeoutMs: rMs
+		}
+		let wState = WriteState{ stream: wStream; appliedTimeoutMs: wMs }
+		Conn{
+			readMu: Mutex[ReadState].New(rState)
+			writeMu: Mutex[WriteState].New(wState)
+			closeMu: Mutex[?net.TcpStream].New(Option[net.TcpStream].Some(stream))
+			readTimeoutMs: box atomic.I64.New(rMs)
+			writeTimeoutMs: box atomic.I64.New(wMs)
+			closed: box atomic.Bool.New(false)
+			healthy: box atomic.Bool.New(true)
+		}
+	}
+
+	/// Updates the socket read timeout in milliseconds (`0` disables timeout).
+	pub fun SetReadTimeoutMs(self, ms: I64) {
+		let v = if ms > 0 { ms } else { 0 }
+		(*self.readTimeoutMs).Store(v)
+	}
+
+	/// Updates the socket write timeout in milliseconds (`0` disables timeout).
+	pub fun SetWriteTimeoutMs(self, ms: I64) {
+		let v = if ms > 0 { ms } else { 0 }
+		(*self.writeTimeoutMs).Store(v)
+	}
+
+	/// Returns `true` if the connection is open and has not encountered a fatal I/O or framing error.
+	pub fun IsHealthy(self) -> Bool {
+		!(*self.closed).Load() && (*self.healthy).Load()
+	}
+
+	/// Returns `true` if `Close()` has been called.
+	pub fun IsClosed(self) -> Bool {
+		(*self.closed).Load()
+	}
+
+	/// Closes the underlying TCP socket (idempotent). Unblocks any concurrent `ReadFrame`/`WriteFrame`.
+	pub fun Close(self) {
+		if !(*self.closed).CompareExchange(false, true) { return }
+		(*self.healthy).Store(false)
+		self.closeMu.With((slot) => {
+			match *slot {
+				.Some(s) => {
+					var raw = s
+					raw.Close()
+					*slot = Option[net.TcpStream].None
+				}
+				.None => {}
+			}
+		})
+	}
+
+	/// Encodes and writes a single `core.Frame` to the connection.
+	pub fun WriteFrame(self, frame: core.Frame) -> Unit ! core.Error {
+		let wire = try core.EncodeFrame(frame)
+		self.WriteRaw(wire)
+	}
+
+	/// Writes pre-encoded length-prefixed wire bytes atomically with respect to other writers.
+	pub fun WriteRaw(self, wire: String) -> Unit ! core.Error {
+		if (*self.closed).Load() {
+			return .Err(core.Error.Retryable("conn-closed", "connection is closed"))
+		}
+		if wire.Len() == 0 { return .Ok(.()) }
+		let result: ^?core.Error = box Option[core.Error].None
+		self.writeMu.With((st) => {
+			if (*self.closed).Load() {
+				*result = .Some(core.Error.Retryable("conn-closed", "connection is closed"))
+				return
+			}
+			let timeoutMs = (*self.writeTimeoutMs).Load()
+			if timeoutMs != st.appliedTimeoutMs {
+				st.stream.SetWriteTimeoutMs(timeoutMs)
+				st.appliedTimeoutMs = timeoutMs
+			}
+			var pos = 0
+			let total = wire.Len()
+			for pos < total {
+				let chunk = if pos == 0 { wire } else { wire.Slice(pos, total) }
+				match st.stream.Send(chunk) {
+					.Ok(n) => {
+						if n <= 0 {
+							(*self.healthy).Store(false)
+							*result = .Some(core.Error.Retryable("write-zero", "socket wrote 0 bytes"))
+							return
+						}
+						pos += n
+					}
+					.Err(e) => {
+						(*self.healthy).Store(false)
+						*result = .Some(core.Error.Retryable("write-io", e))
+						return
+					}
+				}
+			}
+		})
+		match *result {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+
+	/// Reads the next complete `core.Frame` from the persistent read buffer.
+	pub fun ReadFrame(self) -> core.Frame ! core.Error {
+		if (*self.closed).Load() {
+			return .Err(core.Error.Retryable("conn-closed", "connection is closed"))
+		}
+		let outFrame: ^?core.Frame = box Option[core.Frame].None
+		let outErr: ^?core.Error = box Option[core.Error].None
+
+		self.readMu.With((st) => {
+			if (*self.closed).Load() {
+				*outErr = .Some(core.Error.Retryable("conn-closed", "connection is closed"))
+				return
+			}
+			let timeoutMs = (*self.readTimeoutMs).Load()
+			if timeoutMs != st.appliedTimeoutMs {
+				st.stream.SetReadTimeoutMs(timeoutMs)
+				st.appliedTimeoutMs = timeoutMs
+			}
+
+			// Step 1: Ensure at least 4 bytes for the big-endian payload length header.
+			for st.buf.Len() - st.offset < 4 {
+				let chunk = match st.stream.Recv(st.chunkBytes) {
+					.Ok(c) => c
+					.Err(e) => {
+						(*self.healthy).Store(false)
+						*outErr = .Some(core.Error.Retryable("read-io", e))
+						return
+					}
+				}
+				if chunk.Len() == 0 {
+					(*self.healthy).Store(false)
+					*outErr = .Some(core.Error.Retryable("eof", "connection closed by peer"))
+					return
+				}
+				if st.offset >= st.buf.Len() {
+					st.buf = chunk
+					st.offset = 0
+				} else {
+					let rem = st.buf.Slice(st.offset, st.buf.Len())
+					st.buf = rem + chunk
+					st.offset = 0
+				}
+			}
+
+			let payloadLen = core.ReadU32BE(st.buf, st.offset)
+			if payloadLen < 10 || payloadLen > core.MAX_FRAME_BYTES {
+				(*self.healthy).Store(false)
+				*outErr = .Some(core.Error.Invalid("frame-size", "invalid frame payload length: " + payloadLen.ToString()))
+				return
+			}
+
+			let need = 4 + payloadLen
+			let avail = st.buf.Len() - st.offset
+
+			// Fast path: full frame is already present in the persistent buffer (e.g. coalesced packets).
+			if avail >= need {
+				let payload = st.buf.Slice(st.offset + 4, st.offset + need)
+				st.offset += need
+				if st.offset >= st.buf.Len() {
+					st.buf = ""
+					st.offset = 0
+				}
+				match core.DecodePayload(payload) {
+					.Ok(f) => {
+						*outFrame = .Some(f)
+					}
+					.Err(e) => {
+						(*self.healthy).Store(false)
+						*outErr = .Some(e)
+					}
+				}
+				return
+			}
+
+			// Slow path: frame spans multiple TCP reads; accumulate linearly into StringBuilder
+			// while preserving any trailing bytes from the final chunk for the next frame.
+			let sb = StringBuilder.New()
+			let initialPayload = st.buf.Slice(st.offset + 4, st.buf.Len())
+			sb.Append(initialPayload)
+			var have = initialPayload.Len()
+			st.buf = ""
+			st.offset = 0
+
+			for have < payloadLen {
+				let remNeed = payloadLen - have
+				let readSize = if remNeed > st.chunkBytes {
+					if remNeed > MAX_READ_CHUNK_BYTES {
+						MAX_READ_CHUNK_BYTES
+					} else {
+						remNeed
+					}
+				} else {
+					st.chunkBytes
+				}
+				let chunk = match st.stream.Recv(readSize) {
+					.Ok(c) => c
+					.Err(e) => {
+						(*self.healthy).Store(false)
+						*outErr = .Some(core.Error.Retryable("read-io", e))
+						return
+					}
+				}
+				if chunk.Len() == 0 {
+					(*self.healthy).Store(false)
+					*outErr = .Some(core.Error.Retryable("eof", "unexpected EOF mid-frame"))
+					return
+				}
+				let chunkLen = chunk.Len()
+				if have + chunkLen <= payloadLen {
+					sb.Append(chunk)
+					have += chunkLen
+				} else {
+					let take = payloadLen - have
+					sb.Append(chunk.Slice(0, take))
+					st.buf = chunk
+					st.offset = take
+					have = payloadLen
+				}
+			}
+
+			match core.DecodePayload(sb.Build()) {
+				.Ok(f) => {
+					*outFrame = .Some(f)
+				}
+				.Err(e) => {
+					(*self.healthy).Store(false)
+					*outErr = .Some(e)
+				}
+			}
+		})
+
+		match *outErr {
+			.Some(e) => .Err(e)
+			.None => match *outFrame {
+				.Some(f) => .Ok(f)
+				.None => .Err(core.Error.Internal("read-frame", "empty decode result"))
+			}
+		}
+	}
+}
+
+pub struct ServerOptions {
+	pub host: String = "0.0.0.0"
+	pub port: I64 = 0
+	pub maxConns: I64 = DEFAULT_MAX_CONNS
+	pub readTimeoutMs: I64 = 0
+	pub writeTimeoutMs: I64 = 0
+	pub readChunkBytes: I64 = DEFAULT_READ_CHUNK_BYTES
+}
+
+def ServerOptions {
+	pub fun Default() -> ServerOptions {
+		ServerOptions{
+			host: "0.0.0.0"
+			port: 0
+			maxConns: DEFAULT_MAX_CONNS
+			readTimeoutMs: 0
+			writeTimeoutMs: 0
+			readChunkBytes: DEFAULT_READ_CHUNK_BYTES
+		}
+	}
+}
+
+/// Bounded TCP frame server with transient accept-error backoff and graceful shutdown.
+pub struct Server {
+	listener: net.TcpListener
+	closeMu: Mutex[?net.TcpListener]
+	port: I64
+	opts: ServerOptions
+	slots: Channel[I64]
+	activeMu: Mutex[Map[I64, Conn]]
+	nextConnId: ^atomic.I64
+	stopping: ^atomic.Bool
+	listenerClosed: ^atomic.Bool
+	started: ^atomic.Bool
+	acceptDone: Channel[I64]
+	wg: sync.WaitGroup
+}
+
+def Server {
+	/// Binds and listens on `opts.host:opts.port` (pass `port = 0` for an ephemeral port).
+	pub fun Listen(opts: ServerOptions) -> Server ! core.Error {
+		if opts.port < 0 || opts.port > 65535 {
+			return .Err(core.Error.Invalid("server-port", "port must be 0..65535"))
+		}
+		let maxConns = if opts.maxConns < 1 { DEFAULT_MAX_CONNS } else { opts.maxConns }
+		let bindHost = if opts.host.Len() == 0 || opts.host == "0.0.0.0" {
+			"0.0.0.0"
+		} else {
+			match net.ResolveHost(opts.host) {
+				.Ok(addr) => addr
+				.Err(e) => return .Err(core.Error.Invalid("server-host", "resolve host failed: " + e))
+			}
+		}
+		let listener = match net.TcpListener.Listen(bindHost, opts.port) {
+			.Ok(l) => l
+			.Err(e) => return .Err(core.Error.Retryable("listen", "tcp listen failed: " + e))
+		}
+		let actualPort = listener.Port()
+		var cleanOpts = opts
+		cleanOpts.maxConns = maxConns
+		cleanOpts.readChunkBytes = ClampChunkBytes(opts.readChunkBytes)
+		.Ok(Server{
+			listener: listener
+			closeMu: Mutex[?net.TcpListener].New(Option[net.TcpListener].Some(listener))
+			port: actualPort
+			opts: cleanOpts
+			slots: Channel[I64].New(maxConns)
+			activeMu: Mutex[Map[I64, Conn]].New(Map[I64, Conn].New())
+			nextConnId: box atomic.I64.New(0)
+			stopping: box atomic.Bool.New(false)
+			listenerClosed: box atomic.Bool.New(false)
+			started: box atomic.Bool.New(false)
+			acceptDone: Channel[I64].New(1)
+			wg: sync.WaitGroup.New()
+		})
+	}
+
+	/// Returns the bound local TCP port.
+	pub fun Port(self) -> I64 {
+		self.port
+	}
+
+	/// Returns the number of currently active connection handlers.
+	pub fun ActiveConns(self) -> I64 {
+		self.slots.Len()
+	}
+
+	/// Returns `true` once `Shutdown()` or `CloseAll()` has been initiated.
+	pub fun IsStopping(self) -> Bool {
+		(*self.stopping).Load()
+	}
+
+	/// Starts the accept loop in a background coroutine.
+	pub fun Start(self, handler: (Conn) -> Unit) {
+		if !(*self.started).CompareExchange(false, true) { return }
+		_ = spawn { self.RunAcceptLoop(handler) }
+	}
+
+	/// Runs the accept loop synchronously until `Shutdown()` is called.
+	pub fun Serve(self, handler: (Conn) -> Unit) {
+		if !(*self.started).CompareExchange(false, true) { return }
+		self.RunAcceptLoop(handler)
+	}
+
+	fun RunAcceptLoop(self, handler: (Conn) -> Unit) {
+		defer {
+			var done = self.acceptDone
+			done.Close()
+		}
+		let connOpts = ConnOptions{
+			readTimeoutMs: self.opts.readTimeoutMs
+			writeTimeoutMs: self.opts.writeTimeoutMs
+			readChunkBytes: self.opts.readChunkBytes
+		}
+		var backoffMs = 0
+
+		for !(*self.stopping).Load() {
+			match self.listener.Accept() {
+				.Ok(stream) => {
+					backoffMs = 0
+					if (*self.stopping).Load() {
+						var s = stream
+						s.Close()
+						break
+					}
+					match self.slots.TrySend(1) {
+						.Ok => {}
+						_ => {
+							// Bounded connection limit reached: reject immediately without spawning.
+							var s = stream
+							s.Close()
+							continue
+						}
+					}
+					let conn = Conn.FromStream(stream, connOpts)
+					let cid = (*self.nextConnId).FetchAdd(1) + 1
+					self.activeMu.With((m) => { (*m).Set(cid, conn) })
+					self.wg.Add(1)
+					_ = spawn {
+						defer {
+							conn.Close()
+							self.activeMu.With((m) => {
+								_ = (*m).Delete(cid)
+							})
+							_ = self.slots.TryRecv()
+							self.wg.Done()
+						}
+						handler(conn)
+					}
+				}
+				.Err(_) => {
+					if (*self.stopping).Load() { break }
+					// Transient accept error (e.g. EMFILE): bounded exponential backoff.
+					if backoffMs == 0 {
+						backoffMs = 5
+					} else if backoffMs < 200 {
+						backoffMs *= 2
+						if backoffMs > 200 {
+							backoffMs = 200
+						}
+					}
+					time.SleepMillis(backoffMs)
+				}
+			}
+		}
+	}
+
+	fun CloseListener(self) {
+		if !(*self.listenerClosed).CompareExchange(false, true) { return }
+		self.closeMu.With((slot) => {
+			match *slot {
+				.Some(l) => {
+					var raw = l
+					raw.Close()
+					*slot = Option[net.TcpListener].None
+				}
+				.None => {}
+			}
+		})
+	}
+
+	/// Stops accepting new connections and waits for all in-flight handlers to finish cleanly.
+	pub fun Shutdown(self) {
+		(*self.stopping).Store(true)
+		self.CloseListener()
+		if (*self.started).Load() {
+			_ = <-self.acceptDone
+		}
+		self.wg.Wait()
+	}
+
+	/// Stops accepting, actively closes all currently open connections, and waits for handlers to exit.
+	pub fun CloseAll(self) {
+		(*self.stopping).Store(true)
+		self.CloseListener()
+		if (*self.started).Load() {
+			_ = <-self.acceptDone
+		}
+		let conns: List[Conn] = []
+		self.activeMu.With((m) => {
+			for c in (*m).Values() {
+				conns.Push(c)
+			}
+		})
+		for c in conns {
+			c.Close()
+		}
+		self.wg.Wait()
+	}
+}

@@ -1,0 +1,101 @@
+//! Pluggable storage interface for Line runtime.
+//!
+//! Provides unconditional monotonic shard epoch fencing, idempotent multi-entity
+//! transactions with receipt & player-event replay, and transactional outbox
+//! consumption. Zero business types.
+
+import line.core
+
+/// Transaction body executed inside `Store.ExecuteTx`.
+///
+/// Receives a mutable `core.TxContext` preloaded with the declared participant
+/// entity snapshots. Returns the command reply string on success, or a
+/// `core.Error` (`ErrorKind.Rejected` commits a rejected receipt; all other
+/// errors abort without committing).
+pub type TxRunner = (^core.TxContext) -> String ! core.Error
+
+/// Result of `Store.ExecuteTx`, carrying the committed/replayed receipt and
+/// any `core.PlayerEvent`s persisted atomically with that receipt so crash
+/// retries / receipt replays never lose emitted player events.
+pub struct TxResult {
+	pub receipt: core.Receipt
+	pub playerEvents: List[core.PlayerEvent]
+	pub replayed: Bool
+}
+
+/// Persisted outbox record emitted atomically by `Store.ExecuteTx`.
+pub struct OutboxRecord {
+	pub id: String
+	pub shardId: I64
+	pub actorId: I64
+	pub requestId: I64
+	pub topic: String
+	pub payload: String
+}
+
+/// Pluggable storage backend implemented by adapters (`memory`, `mongo`, etc.).
+pub struct Store {
+	/// Unconditionally and atomically increments the fencing epoch for `shardId`
+	/// (starting at 1 if absent) and returns the new strictly higher epoch.
+	pub claimEpoch: (I64) -> I64 ! core.Error
+
+	/// Executes an idempotent multi-entity transaction fenced by `(intent.shardId, intent.epoch)`:
+	/// 1. Validates `keys` (`1..MAX_TX_ENTITIES`, unique, valid).
+	/// 2. Verifies the shard's current epoch equals `intent.epoch` (else `ErrorKind.Fenced`).
+	/// 3. Looks up receipt by `(intent.actorId, intent.requestId)`:
+	///    - If found with matching `(command, body)`, returns stored `TxResult` with `replayed = true`
+	///      and the persisted `playerEvents`.
+	///    - If found with mismatched `(command, body)`, returns `ErrorKind.Invalid("id-reused", ...)`.
+	/// 4. Loads snapshots for `keys`, runs `run(ctx)`, and atomically commits:
+	///    - On `.Ok(reply)`: entity mutations (with optimistic version check), `ctx.outbox`,
+	///      committed receipt, and `ctx.playerEvents` (persisted with the receipt).
+	///    - On `.Err(e)` where `e.kind == .Rejected`: rejected receipt only (no mutations/outbox/events),
+	///      returning `.Ok(TxResult{ receipt: rejected; playerEvents: []; replayed: false })`.
+	///    - On any other `.Err(e)`: aborts and returns `.Err(e)`.
+	pub executeTx: (core.TxIntent, List[core.EntityKey], TxRunner) -> TxResult ! core.Error
+
+	/// Fetches up to `limit` unacknowledged outbox records for `shardId` in FIFO order.
+	pub fetchOutbox: (I64, I64) -> List[OutboxRecord] ! core.Error
+
+	/// Marks the specified outbox record IDs as acknowledged/consumed.
+	pub ackOutbox: (List[String]) -> Unit ! core.Error
+
+	/// Releases underlying client resources cleanly on shutdown.
+	pub close: () -> Unit
+}
+
+def Store {
+	pub fun ClaimEpoch(self, shardId: I64) -> I64 ! core.Error {
+		if shardId <= 0 {
+			return .Err(core.Error.Invalid("shard-epoch", "shardId must be > 0"))
+		}
+		self.claimEpoch(shardId)
+	}
+
+	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: TxRunner) -> TxResult ! core.Error {
+		if intent.shardId <= 0 || intent.epoch <= 0 || intent.actorId <= 0 || intent.requestId <= 0 {
+			return .Err(core.Error.Invalid("tx-intent", "shardId, epoch, actorId, requestId must be > 0"))
+		}
+		if intent.command.Len() == 0 {
+			return .Err(core.Error.Invalid("tx-intent", "command must not be empty"))
+		}
+		let validKeys = try core.ValidateParticipants(keys)
+		self.executeTx(intent, validKeys, run)
+	}
+
+	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[OutboxRecord] ! core.Error {
+		if shardId <= 0 || limit < 1 {
+			return .Err(core.Error.Invalid("outbox-fetch", "shardId must be > 0 and limit >= 1"))
+		}
+		self.fetchOutbox(shardId, limit)
+	}
+
+	pub fun AckOutbox(self, ids: List[String]) -> Unit ! core.Error {
+		if ids.Len() == 0 { return .Ok(.()) }
+		self.ackOutbox(ids)
+	}
+
+	pub fun Close(self) {
+		self.close()
+	}
+}

@@ -1,0 +1,44 @@
+//! Stateless out-of-game LogicWorker.
+//!
+//! Executes registered `core.LogicRegistry` commands and internal serial player
+//! events against `Store.ExecuteTx`. Holds no mutable per-player state and can
+//! be horizontally scaled behind a Deployment or invoked in-process by Scheduler.
+
+import line.core
+
+/// Stateless worker binding a `core.LogicRegistry` to a `Store`.
+pub struct LogicWorker {
+	registry: core.LogicRegistry
+	store: Store
+}
+
+def LogicWorker {
+	pub fun New(registry: core.LogicRegistry, store: Store) -> LogicWorker {
+		LogicWorker{ registry: registry; store: store }
+	}
+
+	pub fun Registry(self) -> core.LogicRegistry {
+		self.registry
+	}
+
+	/// Executes an out-of-game player command atomically via `Store.ExecuteTx`.
+	pub fun ExecuteCommand(self, intent: core.TxIntent, keys: List[core.EntityKey]) -> TxResult ! core.Error {
+		let spec = match self.registry.FindCommand(intent.command) {
+			.Some(s) => s
+			.None => return .Err(core.Error.Invalid("unknown-command", "unregistered command: " + intent.command))
+		}
+		self.store.ExecuteTx(intent, keys, (ctx) => { spec.handle(ctx, intent.actorId, intent.body) })
+	}
+
+	/// Executes an internal serial player event atomically via `Store.ExecuteTx`.
+	pub fun ExecuteEvent(self, intent: core.TxIntent, keys: List[core.EntityKey]) -> TxResult ! core.Error {
+		let spec = match self.registry.FindEvent(intent.command) {
+			.Some(s) => s
+			.None => return .Err(core.Error.Invalid("unknown-event", "unregistered event: " + intent.command))
+		}
+		self.store.ExecuteTx(intent, keys, (ctx) => {
+			try spec.handle(ctx, intent.actorId, intent.body)
+			.Ok("ok")
+		})
+	}
+}

@@ -1,0 +1,497 @@
+//! Cloud-native / Kubernetes-ready configuration, health probes, and structured logging.
+//!
+//! No hardcoded `127.0.0.1`: bind defaults to `0.0.0.0` and all endpoints, shard IDs,
+//! timeouts, and limits are configurable via environment variables or explicit structs.
+
+import line.core
+import std.os
+import std.strings
+
+// ---------------------------------------------------------------------------
+// Environment variable helpers
+// ---------------------------------------------------------------------------
+
+pub fun EnvString(key: String, fallback: String) -> String {
+	match os.LookupEnv(key) {
+		.Some(v) => if v.Len() > 0 { v } else { fallback }
+		.None => fallback
+	}
+}
+
+pub fun EnvI64(key: String, fallback: I64) -> I64 ! core.Error {
+	match os.LookupEnv(key) {
+		.Some(v) => {
+			if v.Len() == 0 { return .Ok(fallback) }
+			match I64.Parse(v) {
+				.Some(n) => .Ok(n)
+				.None => .Err(core.Error.Invalid("env-parse", "invalid integer for env " + key))
+			}
+		}
+		.None => .Ok(fallback)
+	}
+}
+
+pub fun EnvBool(key: String, fallback: Bool) -> Bool ! core.Error {
+	match os.LookupEnv(key) {
+		.Some(v) => {
+			let lower = v.ToLower()
+			if lower.Len() == 0 { return .Ok(fallback) }
+			if lower == "1" || lower == "true" || lower == "yes" { return .Ok(true) }
+			if lower == "0" || lower == "false" || lower == "no" { return .Ok(false) }
+			.Err(core.Error.Invalid("env-parse", "invalid bool for env " + key))
+		}
+		.None => .Ok(fallback)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Network & Role Configurations
+// ---------------------------------------------------------------------------
+
+/// Bind and advertise address configuration (suitable for K8s Pods / Services).
+pub struct NetConfig {
+	pub bindHost: String
+	pub bindPort: I64
+	pub advertiseHost: String
+	pub advertisePort: I64
+}
+
+def NetConfig {
+	pub fun Default(port: I64) -> NetConfig {
+		NetConfig{
+			bindHost: "0.0.0.0"
+			bindPort: port
+			advertiseHost: ""
+			advertisePort: port
+		}
+	}
+
+	pub fun FromEnv(prefix: String, defaultPort: I64) -> NetConfig ! core.Error {
+		let bindHost = EnvString(prefix + "_BIND_HOST", "0.0.0.0")
+		let bindPort = try EnvI64(prefix + "_BIND_PORT", defaultPort)
+		let advHost = EnvString(prefix + "_ADVERTISE_HOST", EnvString("POD_IP", ""))
+		let advPort = try EnvI64(prefix + "_ADVERTISE_PORT", bindPort)
+		let cfg = NetConfig{
+			bindHost: bindHost
+			bindPort: bindPort
+			advertiseHost: advHost
+			advertisePort: advPort
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun BindAddr(self) -> String {
+		self.bindHost + ":" + self.bindPort.ToString()
+	}
+
+	pub fun AdvertiseAddr(self) -> String {
+		let host = if self.advertiseHost.Len() > 0 { self.advertiseHost } else { self.bindHost }
+		let port = if self.advertisePort > 0 { self.advertisePort } else { self.bindPort }
+		host + ":" + port.ToString()
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		if self.bindHost.Len() == 0 {
+			return .Err(core.Error.Invalid("net-config", "bindHost must not be empty"))
+		}
+		if self.bindPort < 0 || self.bindPort > 65535 {
+			return .Err(core.Error.Invalid("net-config", "bindPort out of range 0..65535"))
+		}
+		if self.advertisePort < 0 || self.advertisePort > 65535 {
+			return .Err(core.Error.Invalid("net-config", "advertisePort out of range 0..65535"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for a sharded Scheduler instance (StatefulSet / sharded role).
+pub struct SchedulerConfig {
+	pub shardId: I64
+	pub nodeId: String
+	pub net: NetConfig
+	pub leaseTtlMs: I64
+	pub leaseRenewMs: I64
+	pub routeTtlMs: I64
+	pub mailboxCapacity: I64
+	pub mailboxMaxKeys: I64
+	pub mailboxPerKey: I64
+	pub maxAttempts: I64
+	pub retryBackoffMs: I64
+	pub maxSessions: I64
+	pub drainTimeoutMs: I64
+	pub workerTimeoutMs: I64
+}
+
+def SchedulerConfig {
+	pub fun Default() -> SchedulerConfig {
+		SchedulerConfig{
+			shardId: 1
+			nodeId: "scheduler-1"
+			net: NetConfig.Default(7100)
+			leaseTtlMs: 5000
+			leaseRenewMs: 1500
+			routeTtlMs: 30000
+			mailboxCapacity: 1024
+			mailboxMaxKeys: core.MAX_TX_ENTITIES
+			mailboxPerKey: 64
+			maxAttempts: 4
+			retryBackoffMs: 25
+			maxSessions: 10000
+			drainTimeoutMs: 10000
+			workerTimeoutMs: 5000
+		}
+	}
+
+	pub fun FromEnv() -> SchedulerConfig ! core.Error {
+		let d = SchedulerConfig.Default()
+		let shardId = try EnvI64("LINE_SHARD_ID", d.shardId)
+		let nodeId = EnvString("LINE_NODE_ID", EnvString("HOSTNAME", "scheduler-" + shardId.ToString()))
+		let net = try NetConfig.FromEnv("LINE_SCHEDULER", d.net.bindPort)
+		let leaseTtlMs = try EnvI64("LINE_LEASE_TTL_MS", d.leaseTtlMs)
+		let leaseRenewMs = try EnvI64("LINE_LEASE_RENEW_MS", d.leaseRenewMs)
+		let routeTtlMs = try EnvI64("LINE_ROUTE_TTL_MS", d.routeTtlMs)
+		let mailboxCapacity = try EnvI64("LINE_MAILBOX_CAPACITY", d.mailboxCapacity)
+		let mailboxMaxKeys = try EnvI64("LINE_MAILBOX_MAX_KEYS", d.mailboxMaxKeys)
+		let mailboxPerKey = try EnvI64("LINE_MAILBOX_PER_KEY", d.mailboxPerKey)
+		let maxAttempts = try EnvI64("LINE_MAX_ATTEMPTS", d.maxAttempts)
+		let retryBackoffMs = try EnvI64("LINE_RETRY_BACKOFF_MS", d.retryBackoffMs)
+		let maxSessions = try EnvI64("LINE_MAX_SESSIONS", d.maxSessions)
+		let drainTimeoutMs = try EnvI64("LINE_DRAIN_TIMEOUT_MS", d.drainTimeoutMs)
+		let workerTimeoutMs = try EnvI64("LINE_WORKER_TIMEOUT_MS", d.workerTimeoutMs)
+		let cfg = SchedulerConfig{
+			shardId: shardId
+			nodeId: nodeId
+			net: net
+			leaseTtlMs: leaseTtlMs
+			leaseRenewMs: leaseRenewMs
+			routeTtlMs: routeTtlMs
+			mailboxCapacity: mailboxCapacity
+			mailboxMaxKeys: mailboxMaxKeys
+			mailboxPerKey: mailboxPerKey
+			maxAttempts: maxAttempts
+			retryBackoffMs: retryBackoffMs
+			maxSessions: maxSessions
+			drainTimeoutMs: drainTimeoutMs
+			workerTimeoutMs: workerTimeoutMs
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		try self.net.Validate()
+		if self.shardId <= 0 {
+			return .Err(core.Error.Invalid("scheduler-config", "shardId must be > 0"))
+		}
+		if self.nodeId.Len() == 0 {
+			return .Err(core.Error.Invalid("scheduler-config", "nodeId must not be empty"))
+		}
+		if self.leaseTtlMs < 100 || self.leaseRenewMs < 20 || self.leaseRenewMs >= self.leaseTtlMs {
+			return .Err(core.Error.Invalid("scheduler-config", "require 20 <= leaseRenewMs < leaseTtlMs and leaseTtlMs >= 100"))
+		}
+		if self.maxAttempts < 1 || self.maxSessions < 1 || self.drainTimeoutMs < 100 {
+			return .Err(core.Error.Invalid("scheduler-config", "maxAttempts >= 1, maxSessions >= 1, drainTimeoutMs >= 100"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for stateless Gateway roles (`LogicGateway` / `SceneGateway`, Deployment).
+pub struct GatewayConfig {
+	pub nodeId: String
+	pub net: NetConfig
+	pub upstreamAddr: String
+	pub maxConnections: I64
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	pub drainTimeoutMs: I64
+}
+
+def GatewayConfig {
+	pub fun Default(port: I64) -> GatewayConfig {
+		GatewayConfig{
+			nodeId: "gateway-1"
+			net: NetConfig.Default(port)
+			upstreamAddr: ""
+			maxConnections: 10000
+			readTimeoutMs: 30000
+			writeTimeoutMs: 10000
+			drainTimeoutMs: 10000
+		}
+	}
+
+	pub fun FromEnv(prefix: String, defaultPort: I64) -> GatewayConfig ! core.Error {
+		let d = GatewayConfig.Default(defaultPort)
+		let nodeId = EnvString(prefix + "_NODE_ID", EnvString("HOSTNAME", d.nodeId))
+		let net = try NetConfig.FromEnv(prefix, defaultPort)
+		let upstreamAddr = EnvString(prefix + "_UPSTREAM_ADDR", "")
+		let maxConnections = try EnvI64(prefix + "_MAX_CONNECTIONS", d.maxConnections)
+		let readTimeoutMs = try EnvI64(prefix + "_READ_TIMEOUT_MS", d.readTimeoutMs)
+		let writeTimeoutMs = try EnvI64(prefix + "_WRITE_TIMEOUT_MS", d.writeTimeoutMs)
+		let drainTimeoutMs = try EnvI64(prefix + "_DRAIN_TIMEOUT_MS", d.drainTimeoutMs)
+		let cfg = GatewayConfig{
+			nodeId: nodeId
+			net: net
+			upstreamAddr: upstreamAddr
+			maxConnections: maxConnections
+			readTimeoutMs: readTimeoutMs
+			writeTimeoutMs: writeTimeoutMs
+			drainTimeoutMs: drainTimeoutMs
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		try self.net.Validate()
+		if self.nodeId.Len() == 0 {
+			return .Err(core.Error.Invalid("gateway-config", "nodeId must not be empty"))
+		}
+		if self.maxConnections < 1 || self.drainTimeoutMs < 100 {
+			return .Err(core.Error.Invalid("gateway-config", "maxConnections >= 1 and drainTimeoutMs >= 100"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for a stateful SceneHost instance (StatefulSet role).
+pub struct SceneHostConfig {
+	pub hostId: String
+	pub net: NetConfig
+	pub maxRooms: I64
+	pub hostTtlMs: I64
+	pub heartbeatMs: I64
+	pub reservationTtlMs: I64
+	pub settlementMaxAttempts: I64
+	pub settlementBaseBackoffMs: I64
+	pub drainTimeoutMs: I64
+}
+
+def SceneHostConfig {
+	pub fun Default() -> SceneHostConfig {
+		SceneHostConfig{
+			hostId: "scene-host-1"
+			net: NetConfig.Default(7200)
+			maxRooms: 256
+			hostTtlMs: 5000
+			heartbeatMs: 1500
+			reservationTtlMs: 15000
+			settlementMaxAttempts: 8
+			settlementBaseBackoffMs: 50
+			drainTimeoutMs: 15000
+		}
+	}
+
+	pub fun FromEnv() -> SceneHostConfig ! core.Error {
+		let d = SceneHostConfig.Default()
+		let hostId = EnvString("LINE_HOST_ID", EnvString("HOSTNAME", d.hostId))
+		let net = try NetConfig.FromEnv("LINE_SCENE_HOST", d.net.bindPort)
+		let maxRooms = try EnvI64("LINE_SCENE_MAX_ROOMS", d.maxRooms)
+		let hostTtlMs = try EnvI64("LINE_SCENE_HOST_TTL_MS", d.hostTtlMs)
+		let heartbeatMs = try EnvI64("LINE_SCENE_HEARTBEAT_MS", d.heartbeatMs)
+		let reservationTtlMs = try EnvI64("LINE_SCENE_RESERVATION_TTL_MS", d.reservationTtlMs)
+		let settlementMaxAttempts = try EnvI64("LINE_SETTLEMENT_MAX_ATTEMPTS", d.settlementMaxAttempts)
+		let settlementBaseBackoffMs = try EnvI64("LINE_SETTLEMENT_BASE_BACKOFF_MS", d.settlementBaseBackoffMs)
+		let drainTimeoutMs = try EnvI64("LINE_DRAIN_TIMEOUT_MS", d.drainTimeoutMs)
+		let cfg = SceneHostConfig{
+			hostId: hostId
+			net: net
+			maxRooms: maxRooms
+			hostTtlMs: hostTtlMs
+			heartbeatMs: heartbeatMs
+			reservationTtlMs: reservationTtlMs
+			settlementMaxAttempts: settlementMaxAttempts
+			settlementBaseBackoffMs: settlementBaseBackoffMs
+			drainTimeoutMs: drainTimeoutMs
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		try self.net.Validate()
+		if self.hostId.Len() == 0 || self.maxRooms < 1 {
+			return .Err(core.Error.Invalid("scene-host-config", "hostId non-empty and maxRooms >= 1 required"))
+		}
+		if self.hostTtlMs < 100 || self.heartbeatMs < 20 || self.heartbeatMs >= self.hostTtlMs {
+			return .Err(core.Error.Invalid("scene-host-config", "require 20 <= heartbeatMs < hostTtlMs"))
+		}
+		if self.reservationTtlMs < 100 || self.settlementMaxAttempts < 1 || self.settlementBaseBackoffMs < 1 || self.drainTimeoutMs < 100 {
+			return .Err(core.Error.Invalid("scene-host-config", "reservationTtlMs >= 100, settlementMaxAttempts >= 1, settlementBaseBackoffMs >= 1, drainTimeoutMs >= 100"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Configuration for the independent ScenePlacement controller.
+pub struct PlacementConfig {
+	pub nodeId: String
+	pub reservationTtlMs: I64
+	pub ticketTtlMs: I64
+}
+
+def PlacementConfig {
+	pub fun Default() -> PlacementConfig {
+		PlacementConfig{
+			nodeId: "scene-placement-1"
+			reservationTtlMs: 15000
+			ticketTtlMs: 30000
+		}
+	}
+
+	pub fun FromEnv() -> PlacementConfig ! core.Error {
+		let d = PlacementConfig.Default()
+		let nodeId = EnvString("LINE_PLACEMENT_NODE_ID", EnvString("HOSTNAME", d.nodeId))
+		let reservationTtlMs = try EnvI64("LINE_SCENE_RESERVATION_TTL_MS", d.reservationTtlMs)
+		let ticketTtlMs = try EnvI64("LINE_SCENE_TICKET_TTL_MS", d.ticketTtlMs)
+		if nodeId.Len() == 0 || reservationTtlMs < 100 || ticketTtlMs < 100 {
+			return .Err(core.Error.Invalid("placement-config", "invalid placement config"))
+		}
+		.Ok(PlacementConfig{
+			nodeId: nodeId
+			reservationTtlMs: reservationTtlMs
+			ticketTtlMs: ticketTtlMs
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Health & Readiness State (/healthz & /readyz)
+// ---------------------------------------------------------------------------
+
+pub struct HealthSnapshot {
+	pub live: Bool
+	pub ready: Bool
+	pub draining: Bool
+}
+
+/// Thread-safe health/readiness probe state.
+///
+/// Starts `live=true, ready=false, draining=false`. Calling `StartDrain()`
+/// immediately flips `ready=false` and `draining=true` so K8s stops routing
+/// new traffic before listeners close.
+pub struct HealthState {
+	mu: Mutex[HealthSnapshot]
+}
+
+def HealthState {
+	pub fun New() -> HealthState {
+		HealthState{
+			mu: Mutex[HealthSnapshot].New(HealthSnapshot{ live: true; ready: false; draining: false })
+		}
+	}
+
+	pub fun SetReady(self, ready: Bool) {
+		self.mu.With((s) => {
+			if (*s).draining || !(*s).live {
+				(*s).ready = false
+			} else {
+				(*s).ready = ready
+			}
+		})
+	}
+
+	pub fun StartDrain(self) {
+		self.mu.With((s) => {
+			(*s).draining = true
+			(*s).ready = false
+		})
+	}
+
+	pub fun SetDead(self) {
+		self.mu.With((s) => {
+			(*s).live = false
+			(*s).ready = false
+		})
+	}
+
+	pub fun Snapshot(self) -> HealthSnapshot {
+		self.mu.Get()
+	}
+
+	pub fun IsLive(self) -> Bool {
+		self.mu.Get().live
+	}
+
+	pub fun IsReady(self) -> Bool {
+		let snap = self.mu.Get()
+		snap.live && snap.ready && !snap.draining
+	}
+
+	pub fun IsDraining(self) -> Bool {
+		self.mu.Get().draining
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Structured key=value logging helper (with automatic secret redaction)
+// ---------------------------------------------------------------------------
+
+fun IsSensitiveKey(key: String) -> Bool {
+	let lower = key.ToLower()
+	lower.Contains("password") || lower.Contains("pwd") || lower.Contains("secret") || lower.Contains("token") || lower.Contains("auth") || lower.Contains("credential") || lower.Contains("dsn") || lower.Contains("uri") || lower.Contains("url") || lower.Contains("apikey") || lower.Contains("api_key") || lower.Contains("cookie") || lower.Contains("jwt")
+}
+
+fun QuoteLogValue(v: String) -> String {
+	if v.Len() == 0 { return "\"\"" }
+	var needsQuote = false
+	var i = 0
+	for i < v.Len() {
+		let c = v.ByteAt(i)
+		if c <= b' ' || c == b'"' || c == b'=' || c == b'\\' {
+			needsQuote = true
+			break
+		}
+		i += 1
+	}
+	if !needsQuote { return v }
+	let sb = StringBuilder.New()
+	sb.AppendByte(b'"')
+	var j = 0
+	for j < v.Len() {
+		let c = v.ByteAt(j)
+		if c == b'\n' {
+			sb.Append("\\n")
+		} else if c == b'\r' {
+			sb.Append("\\r")
+		} else if c == b'\t' {
+			sb.Append("\\t")
+		} else if c == b'"' || c == b'\\' {
+			sb.AppendByte(b'\\')
+			sb.AppendByte(c)
+		} else {
+			sb.AppendByte(c)
+		}
+		j += 1
+	}
+	sb.AppendByte(b'"')
+	sb.Build()
+}
+
+/// Formats a structured `key=value` log line, redacting sensitive keys.
+pub fun FormatKV(level: String, component: String, msg: String, fields: Map[String, String]) -> String {
+	let sb = StringBuilder.New()
+	sb.Append("level=")
+	sb.Append(QuoteLogValue(level))
+	sb.Append(" component=")
+	sb.Append(QuoteLogValue(component))
+	sb.Append(" msg=")
+	sb.Append(QuoteLogValue(msg))
+	for k in fields.Keys() {
+		sb.AppendByte(b' ')
+		sb.Append(k)
+		sb.AppendByte(b'=')
+		if IsSensitiveKey(k) {
+			sb.Append("[REDACTED]")
+		} else {
+			sb.Append(QuoteLogValue(fields.GetOr(k, "")))
+		}
+	}
+	sb.Build()
+}
+
+/// Emits a structured `key=value` log line to stdout with automatic secret redaction.
+pub fun LogKV(level: String, component: String, msg: String, fields: Map[String, String]) {
+	Println(FormatKV(level, component, msg, fields))
+}

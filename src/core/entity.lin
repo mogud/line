@@ -1,0 +1,225 @@
+//! Generic multi-entity Unit of Work (UoW) and transaction intent types.
+//!
+//! Replaces rigid fixed-pair `[P, G]` abstractions with arbitrary `EntityKey`
+//! participation, bounded by `MAX_TX_ENTITIES` to enforce aggregate design hygiene.
+
+pub const MAX_TX_ENTITIES: I64 = 8
+
+pub struct EntityKey {
+	pub kind: String
+	pub id: I64
+}
+
+def EntityKey {
+	pub fun New(kind: String, id: I64) -> EntityKey {
+		EntityKey{ kind: kind; id: id }
+	}
+
+	pub fun KeyString(self) -> String {
+		self.kind + ":" + self.id.ToString()
+	}
+
+	pub fun Validate(self) -> Unit ! Error {
+		if self.kind.Len() == 0 || self.kind.Len() > 32 || self.id <= 0 {
+			return .Err(Error.Invalid("entity-key", "entity kind must be 1..32 chars and id > 0"))
+		}
+		var i = 0
+		for i < self.kind.Len() {
+			let c = self.kind.ByteAt(i)
+			let ok = c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'_'
+			if !ok {
+				return .Err(Error.Invalid("entity-key", "entity kind must be lowercase alphanumeric/_"))
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+}
+
+pub struct EntityCodec[T] {
+	pub kind: String
+	pub encode: (T) -> String ! Error
+	pub decode: (String) -> T ! Error
+	pub clone: (T) -> T
+}
+
+pub struct Snapshot {
+	pub key: EntityKey
+	pub version: I64
+	pub data: String
+	pub exists: Bool
+}
+
+pub struct Mutation {
+	pub key: EntityKey
+	pub expectedVersion: I64
+	pub nextVersion: I64
+	pub data: String
+	pub existed: Bool
+}
+
+/// Ordered internal event delivered to a target player's serial mailbox.
+pub struct PlayerEvent {
+	pub targetPlayerId: I64
+	pub name: String
+	pub payload: String
+}
+
+/// Transactional outbox event for external async projections/analytics.
+pub struct OutboxEvent {
+	pub topic: String
+	pub payload: String
+}
+
+/// Idempotent execution envelope carried from Scheduler to LogicWorker and Store.
+pub struct TxIntent {
+	pub shardId: I64
+	pub epoch: I64
+	pub actorId: I64
+	pub requestId: I64
+	pub command: String
+	pub body: String
+}
+
+/// Stored idempotent receipt for both committed successes and business rejections.
+pub struct Receipt {
+	pub actorId: I64
+	pub requestId: I64
+	pub command: String
+	pub body: String
+	pub ok: Bool
+	pub reply: String
+	pub errorCode: String
+}
+
+/// Mutable transactional working set over the declared participant entities.
+pub struct TxContext {
+	snapshots: Map[String, Snapshot]
+	dirty: Map[String, String]
+	order: List[EntityKey]
+	pub playerEvents: List[PlayerEvent]
+	pub outbox: List[OutboxEvent]
+}
+
+def TxContext {
+	pub fun New(loaded: List[Snapshot]) -> TxContext {
+		let snaps: Map[String, Snapshot] = [:]
+		let order: List[EntityKey] = []
+		for s in loaded {
+			let ks = s.key.KeyString()
+			snaps.Set(ks, s)
+			order.Push(s.key)
+		}
+		TxContext{
+			snapshots: snaps
+			dirty: [:]
+			order: order
+			playerEvents: []
+			outbox: []
+		}
+	}
+
+	pub fun GetRaw(self, key: EntityKey) -> ?String ! Error {
+		let ks = key.KeyString()
+		let snap = match self.snapshots.Get(ks) {
+			.Some(s) => s
+			.None => return .Err(Error.Invalid("undeclared-entity", "entity not in participants: " + ks))
+		}
+		if let .Some(mod) = self.dirty.Get(ks) {
+			return .Ok(.Some(mod))
+		}
+		if !snap.exists { return .Ok(.None) }
+		.Ok(.Some(snap.data))
+	}
+
+	pub fun Version(self, key: EntityKey) -> I64 ! Error {
+		let ks = key.KeyString()
+		match self.snapshots.Get(ks) {
+			.Some(s) => .Ok(s.version)
+			.None => .Err(Error.Invalid("undeclared-entity", "entity not in participants: " + ks))
+		}
+	}
+
+	pub fun PutRaw(var self, key: EntityKey, data: String) -> Unit ! Error {
+		let ks = key.KeyString()
+		if let .None = self.snapshots.Get(ks) {
+			return .Err(Error.Invalid("undeclared-entity", "entity not in participants: " + ks))
+		}
+		self.dirty.Set(ks, data)
+		.Ok(.())
+	}
+
+	pub fun Load[T](self, codec: EntityCodec[T], id: I64) -> ?T ! Error {
+		let raw = try self.GetRaw(EntityKey.New(codec.kind, id))
+		match raw {
+			.Some(bytes) => {
+				let v = try codec.decode(bytes)
+				.Ok(.Some(codec.clone(v)))
+			}
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun Save[T](var self, codec: EntityCodec[T], id: I64, value: T) -> Unit ! Error {
+		let encoded = try codec.encode(value)
+		self.PutRaw(EntityKey.New(codec.kind, id), encoded)
+	}
+
+	pub fun EmitPlayerEvent(var self, targetPlayerId: I64, name: String, payload: String) -> Unit ! Error {
+		if targetPlayerId <= 0 || name.Len() == 0 {
+			return .Err(Error.Invalid("player-event", "targetPlayerId > 0 and non-empty name required"))
+		}
+		self.playerEvents.Push(PlayerEvent{ targetPlayerId: targetPlayerId; name: name; payload: payload })
+		.Ok(.())
+	}
+
+	pub fun EmitOutbox(var self, topic: String, payload: String) -> Unit ! Error {
+		if topic.Len() == 0 {
+			return .Err(Error.Invalid("outbox-event", "non-empty topic required"))
+		}
+		self.outbox.Push(OutboxEvent{ topic: topic; payload: payload })
+		.Ok(.())
+	}
+
+	/// Computes minimal version-bumped mutations for entities whose bytes actually changed.
+	pub fun Mutations(self) -> List[Mutation] {
+		let out: List[Mutation] = []
+		for key in self.order {
+			let ks = key.KeyString()
+			if let .Some(nextData) = self.dirty.Get(ks) {
+				if let .Some(snap) = self.snapshots.Get(ks) {
+					if !snap.exists || nextData != snap.data {
+						out.Push(Mutation{
+							key: key
+							expectedVersion: snap.version
+							nextVersion: snap.version + 1
+							data: nextData
+							existed: snap.exists
+						})
+					}
+				}
+			}
+		}
+		out
+	}
+}
+
+/// Validates participant keys, enforcing `1..MAX_TX_ENTITIES` and uniqueness.
+pub fun ValidateParticipants(keys: List[EntityKey]) -> List[EntityKey] ! Error {
+	if keys.Len() < 1 {
+		return .Err(Error.Invalid("no-participants", "at least one entity participant is required"))
+	}
+	if keys.Len() > MAX_TX_ENTITIES {
+		return .Err(Error.Invalid("too-many-tx-entities", "transaction exceeds MAX_TX_ENTITIES"))
+	}
+	let seen: Set[String] = Set.New()
+	for k in keys {
+		try k.Validate()
+		let ks = k.KeyString()
+		if seen.Has(ks) {
+			return .Err(Error.Invalid("duplicate-participant", "duplicate participant: " + ks))
+		}
+		seen.Add(ks)
+	}
+	.Ok(keys)
+}

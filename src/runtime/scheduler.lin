@@ -1,0 +1,497 @@
+//! Lightweight shard-aware out-of-game Scheduler.
+//!
+//! Owns shard lease keepalive, epoch fencing, `SessionTable`, and a bounded
+//! multi-key `core.Mailbox` that serializes BOTH player commands and internal
+//! player events per player. Retries ONLY `ErrorKind.Retryable` within budget
+//! and triggers immediate Drain + listener close on lease loss or `Fenced`.
+
+import core.atomic
+import line.core
+import std.sync
+import std.time
+
+pub type DrainHook = () -> Unit
+
+struct JobResult {
+	ok: Bool
+	receipt: core.Receipt
+	err: core.Error
+}
+
+struct PendingJob {
+	jobId: I64
+	isEvent: Bool
+	intent: core.TxIntent
+	keys: List[core.EntityKey]
+	resultCh: Channel[JobResult]
+}
+
+struct ReadyJob {
+	permit: core.Permit
+	job: PendingJob
+}
+
+struct SchedulerState {
+	started: Bool
+	draining: Bool
+	drainReason: String
+	epoch: I64
+	inFlight: I64
+	mailbox: core.Mailbox
+	pending: Map[I64, PendingJob]
+	drainHooks: List[DrainHook]
+}
+
+/// Shard-aware out-of-game Scheduler coordinating Lease, Session, and Mailbox.
+pub struct Scheduler {
+	pub cfg: SchedulerConfig
+	coord: Coordinator
+	store: Store
+	worker: LogicWorker
+	pub sessions: SessionTable
+	pub health: HealthState
+	mu: Mutex[SchedulerState]
+	drainingFlag: ^atomic.Bool
+	stopLeaseCh: Channel[I64]
+	idleCh: Channel[I64]
+	leaseWg: sync.WaitGroup
+}
+
+fun EmptyReceipt() -> core.Receipt {
+	core.Receipt{
+		actorId: 0
+		requestId: 0
+		command: ""
+		body: ""
+		ok: false
+		reply: ""
+		errorCode: ""
+	}
+}
+
+fun EmptyError() -> core.Error {
+	core.Error.Internal("none", "")
+}
+
+/// Ensures `"player:<playerId>"` is always present in the mailbox key set so
+/// commands and internal player events share strict per-player serial semantics.
+fun BuildMailboxKeys(playerId: I64, keys: List[core.EntityKey]) -> List[String] {
+	let playerKey = core.EntityKey.New("player", playerId).KeyString()
+	let out: List[String] = []
+	var hasPlayer = false
+	for k in keys {
+		let ks = k.KeyString()
+		if ks == playerKey {
+			hasPlayer = true
+		}
+		out.Push(ks)
+	}
+	if !hasPlayer {
+		out.Push(playerKey)
+	}
+	out
+}
+
+/// Derives a deterministic positive requestId for an emitted PlayerEvent so
+/// replay of the parent command delivers the event idempotently (at-most-once).
+fun DeriveEventRequestId(parentActorId: I64, parentRequestId: I64, index: I64) -> I64 {
+	let hi: I64 = 1 << 60
+	hi | (parentActorId & 65535) << 40 | (parentRequestId & 1073741823) << 10 | index + 1 & 1023
+}
+
+def Scheduler {
+	pub fun New(cfg: SchedulerConfig, coord: Coordinator, store: Store, worker: LogicWorker) -> Scheduler ! core.Error {
+		try cfg.Validate()
+		.Ok(Scheduler{
+			cfg: cfg
+			coord: coord
+			store: store
+			worker: worker
+			sessions: SessionTable.New(cfg.shardId, cfg.maxSessions, cfg.routeTtlMs)
+			health: HealthState.New()
+			mu: Mutex[SchedulerState].New(SchedulerState{
+			started: false
+			draining: false
+			drainReason: ""
+			epoch: 0
+			inFlight: 0
+			mailbox: core.Mailbox.New(cfg.mailboxCapacity, cfg.mailboxMaxKeys + 1, cfg.mailboxPerKey)
+			pending: [:]
+			drainHooks: []
+		})
+			drainingFlag: box atomic.Bool.New(false)
+			stopLeaseCh: Channel[I64].New(1)
+			idleCh: Channel[I64].New(1)
+			leaseWg: sync.WaitGroup.New()
+		})
+	}
+
+	/// Registers a hook invoked immediately when `Drain` begins (e.g. closing listeners).
+	pub fun RegisterDrainHook(self, hook: DrainHook) {
+		let alreadyDraining = box false
+		self.mu.With((st) => {
+			if st.draining {
+				*alreadyDraining = true
+			} else {
+				st.drainHooks.Push(hook)
+			}
+		})
+		if *alreadyDraining {
+			hook()
+		}
+	}
+
+	pub fun Epoch(self) -> I64 {
+		let ep = box 0
+		self.mu.With((st) => {
+			*ep = st.epoch
+		})
+		*ep
+	}
+
+	pub fun IsDraining(self) -> Bool {
+		(*self.drainingFlag).Load()
+	}
+
+	/// Acquires the shard lease, claims the next unconditional fencing epoch in
+	/// `Store`, marks readiness true, and starts the background lease renewal loop.
+	pub fun Start(self) -> I64 ! core.Error {
+		let acquired = try self.coord.AcquireLease(self.cfg.shardId, self.cfg.nodeId, self.cfg.leaseTtlMs)
+		if !acquired {
+			return .Err(core.Error.Fenced("lease-held", "shard lease already held by another owner"))
+		}
+		let epoch = match self.store.ClaimEpoch(self.cfg.shardId) {
+			.Ok(ep) => ep
+			.Err(e) => {
+				_ = self.coord.ReleaseLease(self.cfg.shardId, self.cfg.nodeId)
+				return .Err(e)
+			}
+		}
+		self.sessions.SetEpoch(epoch)
+		(*self.drainingFlag).Store(false)
+		self.mu.With((st) => {
+			st.started = true
+			st.draining = false
+			st.epoch = epoch
+		})
+		self.health.SetReady(true)
+		self.leaseWg.Add(1)
+		_ = spawn {
+			defer {
+				self.leaseWg.Done()
+			}
+			self.leaseLoop()
+		}
+		.Ok(epoch)
+	}
+
+	fun leaseLoop(self) {
+		let stepMs = if self.cfg.leaseRenewMs < 20 { 20 } else { self.cfg.leaseRenewMs }
+		let sliceMs: I64 = 25
+		for true {
+			var waited: I64 = 0
+			for waited < stepMs {
+				match self.stopLeaseCh.TryRecv() {
+					.Ok(_) => return
+					.Closed => return
+					.Empty => {}
+				}
+				if self.IsDraining() { return }
+				let chunk = if stepMs - waited < sliceMs { stepMs - waited } else { sliceMs }
+				time.SleepMillis(chunk)
+				waited += chunk
+			}
+			match self.stopLeaseCh.TryRecv() {
+				.Ok(_) => return
+				.Closed => return
+				.Empty => {}
+			}
+			if self.IsDraining() { return }
+			match self.coord.RenewLease(self.cfg.shardId, self.cfg.nodeId, self.cfg.leaseTtlMs) {
+				.Ok(renewed) => {
+					if !renewed {
+						_ = spawn { self.Drain("lease-lost") }
+						return
+					}
+				}
+				.Err(e) => {
+					_ = spawn { self.Drain("lease-renew-error:" + e.code) }
+					return
+				}
+			}
+		}
+	}
+
+	/// Submits an out-of-game player command into the shard's serial `Mailbox`.
+	pub fun SubmitCommand(self, actorId: I64, requestId: I64, command: String, body: String) -> core.Receipt ! core.Error {
+		if actorId <= 0 || requestId <= 0 || command.Len() == 0 {
+			return .Err(core.Error.Invalid("command-args", "actorId > 0, requestId > 0, non-empty command required"))
+		}
+		let keys = try self.worker.Registry().ResolveCommandKeys(command, actorId, body)
+		self.submitJob(false, actorId, requestId, command, body, keys)
+	}
+
+	/// Submits an internal serial player event (e.g. match settlement reward) into
+	/// the target player's `Mailbox`, serialized with their external commands.
+	pub fun SubmitEvent(self, targetPlayerId: I64, requestId: I64, eventName: String, payload: String) -> core.Receipt ! core.Error {
+		if targetPlayerId <= 0 || requestId <= 0 || eventName.Len() == 0 {
+			return .Err(core.Error.Invalid("event-args", "targetPlayerId > 0, requestId > 0, non-empty eventName required"))
+		}
+		let keys = try self.worker.Registry().ResolveEventKeys(eventName, targetPlayerId, payload)
+		self.submitJob(true, targetPlayerId, requestId, eventName, payload, keys)
+	}
+
+	fun submitJob(self, isEvent: Bool, actorId: I64, requestId: I64, name: String, body: String, keys: List[core.EntityKey]) -> core.Receipt ! core.Error {
+		let mailboxKeys = BuildMailboxKeys(actorId, keys)
+		let resultCh = Channel[JobResult].New(1)
+		let ready: List[ReadyJob] = []
+		let enqueueErr = box Option[core.Error].None
+
+		self.mu.With((st) => {
+			if st.draining {
+				*enqueueErr = .Some(core.Error.Busy("draining", "scheduler is draining"))
+				return
+			}
+			if !st.started || st.epoch <= 0 {
+				*enqueueErr = .Some(core.Error.Fenced("not-started", "scheduler has no active shard epoch"))
+				return
+			}
+			match st.mailbox.Enqueue(mailboxKeys) {
+				.Ok(jobId) => {
+					let intent = core.TxIntent{
+						shardId: self.cfg.shardId
+						epoch: st.epoch
+						actorId: actorId
+						requestId: requestId
+						command: name
+						body: body
+					}
+					st.pending.Set(jobId, PendingJob{
+						jobId: jobId
+						isEvent: isEvent
+						intent: intent
+						keys: keys
+						resultCh: resultCh
+					})
+					for true {
+						match st.mailbox.Next() {
+							.Some(p) => {
+								if let .Some(j) = st.pending.Get(p.id) {
+									st.inFlight += 1
+									ready.Push(ReadyJob{ permit: p; job: j })
+								}
+							}
+							.None => break
+						}
+					}
+				}
+				.Err(e) => {
+					*enqueueErr = .Some(e)
+				}
+			}
+		})
+
+		if let .Some(e) = *enqueueErr {
+			return .Err(e)
+		}
+
+		for r in ready {
+			let item = r
+			_ = spawn { self.runJob(item.permit, item.job) }
+		}
+
+		match <-resultCh {
+			.Some(res) => {
+				if res.ok { return .Ok(res.receipt) }
+				.Err(res.err)
+			}
+			.None => .Err(core.Error.Busy("draining", "scheduler closed before result"))
+		}
+	}
+
+	fun runJob(self, initialPermit: core.Permit, job: PendingJob) {
+		var permit = initialPermit
+		for true {
+			let execRes = if job.isEvent { self.worker.ExecuteEvent(job.intent, job.keys) } else { self.worker.ExecuteCommand(job.intent, job.keys) }
+
+			match execRes {
+				.Ok(outcome) => {
+					let nextWave = self.completeJob(permit)
+					for r in nextWave {
+						let item = r
+						_ = spawn { self.runJob(item.permit, item.job) }
+					}
+					_ = job.resultCh.TrySend(JobResult{ ok: true; receipt: outcome.receipt; err: EmptyError() })
+					if outcome.receipt.ok && outcome.playerEvents.Len() > 0 {
+						self.dispatchEmittedEvents(job.intent.actorId, job.intent.requestId, outcome.playerEvents)
+					}
+					return
+				}
+				.Err(err) => {
+					if err.IsFenced() {
+						// Resolve only this permit WITHOUT popping nextWave so queued jobs
+						// remain eligible for Drain() cancellation and inFlight never leaks.
+						let nowIdle = box false
+						self.mu.With((st) => {
+							_ = st.mailbox.Resolve(permit)
+							_ = st.pending.Delete(permit.id)
+							st.inFlight -= 1
+							if st.draining && st.inFlight <= 0 {
+								*nowIdle = true
+							}
+						})
+						if *nowIdle {
+							_ = self.idleCh.TrySend(1)
+						}
+						_ = job.resultCh.TrySend(JobResult{ ok: false; receipt: EmptyReceipt(); err: err })
+						_ = spawn { self.Drain("fenced:" + err.code) }
+						return
+					}
+					if err.IsRetryable() {
+						let nextPermit = box Option[core.Permit].None
+						self.mu.With((st) => {
+							if !st.draining {
+								*nextPermit = st.mailbox.Retry(permit, self.cfg.maxAttempts)
+							}
+						})
+						if let .Some(np) = *nextPermit {
+							let backoff = self.cfg.retryBackoffMs * np.attempt
+							if backoff > 0 {
+								time.SleepMillis(backoff)
+							}
+							permit = np
+							continue
+						}
+					}
+					// Terminal error or retry budget exhausted.
+					let nextWave = self.completeJob(permit)
+					for r in nextWave {
+						let item = r
+						_ = spawn { self.runJob(item.permit, item.job) }
+					}
+					_ = job.resultCh.TrySend(JobResult{ ok: false; receipt: EmptyReceipt(); err: err })
+					return
+				}
+			}
+		}
+	}
+
+	fun completeJob(self, permit: core.Permit) -> List[ReadyJob] {
+		let ready: List[ReadyJob] = []
+		let nowIdle = box false
+		self.mu.With((st) => {
+			_ = st.mailbox.Resolve(permit)
+			_ = st.pending.Delete(permit.id)
+			st.inFlight -= 1
+			if st.draining {
+				if st.inFlight <= 0 {
+					*nowIdle = true
+				}
+				return
+			}
+			for true {
+				match st.mailbox.Next() {
+					.Some(p) => {
+						if let .Some(j) = st.pending.Get(p.id) {
+							st.inFlight += 1
+							ready.Push(ReadyJob{ permit: p; job: j })
+						}
+					}
+					.None => break
+				}
+			}
+		})
+		if *nowIdle {
+			_ = self.idleCh.TrySend(1)
+		}
+		ready
+	}
+
+	fun dispatchEmittedEvents(self, parentActorId: I64, parentRequestId: I64, events: List[core.PlayerEvent]) {
+		var idx: I64 = 0
+		for ev in events {
+			let e = ev
+			let rid = DeriveEventRequestId(parentActorId, parentRequestId, idx)
+			idx += 1
+			_ = spawn {
+				_ = self.SubmitEvent(e.targetPlayerId, rid, e.name, e.payload)
+			}
+		}
+	}
+
+	/// Immediately flips readiness false, invokes drain hooks (closing listeners),
+	/// cancels unstarted queued jobs, waits for in-flight jobs within `drainTimeoutMs`,
+	/// kicks sessions, and releases the shard lease.
+	pub fun Drain(self, reason: String) {
+		self.health.StartDrain()
+		(*self.drainingFlag).Store(true)
+		let hooks: List[DrainHook] = []
+		let cancelledChs: List[Channel[JobResult]] = []
+		let alreadyDraining = box false
+		let remainingInFlight = box 0
+
+		self.mu.With((st) => {
+			if st.draining {
+				*alreadyDraining = true
+				return
+			}
+			st.draining = true
+			st.drainReason = reason
+			for h in st.drainHooks {
+				hooks.Push(h)
+			}
+			let emptyHooks: List[DrainHook] = []
+			st.drainHooks = emptyHooks
+			let cancelledIds = st.mailbox.CancelQueued()
+			for id in cancelledIds {
+				if let .Some(j) = st.pending.Get(id) {
+					cancelledChs.Push(j.resultCh)
+					_ = st.pending.Delete(id)
+				}
+			}
+			*remainingInFlight = st.inFlight
+		})
+
+		if *alreadyDraining { return }
+
+		// Signal lease loop to stop immediately.
+		_ = self.stopLeaseCh.TrySend(1)
+
+		// Unblock all cancelled queued callers FIRST so gateway handlers blocked in
+		// SubmitCommand can unwind without deadlocking LogicGateway.Drain().
+		let drainErr = core.Error.Busy("draining", "scheduler draining: " + reason)
+		for ch in cancelledChs {
+			_ = ch.TrySend(JobResult{ ok: false; receipt: EmptyReceipt(); err: drainErr })
+		}
+
+		// Invoke drain hooks asynchronously so listener close happens immediately
+		// without deadlocking on in-flight handlers that are still finishing below.
+		for h in hooks {
+			let hook = h
+			_ = spawn { hook() }
+		}
+
+		// Wait for in-flight jobs up to drainTimeoutMs.
+		if *remainingInFlight > 0 {
+			let startNs = time.NowNanos()
+			let budgetNs = self.cfg.drainTimeoutMs * 1000000
+			for time.ElapsedNanos(startNs) < budgetNs {
+				match self.idleCh.TryRecv() {
+					.Ok(_) => break
+					.Closed => break
+					.Empty => {}
+				}
+				let cur = box 0
+				self.mu.With((st) => {
+					*cur = st.inFlight
+				})
+				if *cur <= 0 { break }
+				time.SleepMillis(5)
+			}
+		}
+
+		self.sessions.DrainAndKickAll(self.coord)
+		_ = self.coord.ReleaseLease(self.cfg.shardId, self.cfg.nodeId)
+		self.leaseWg.Wait()
+	}
+}

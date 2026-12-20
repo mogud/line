@@ -1,0 +1,736 @@
+//! Shared contract test suite for `line.adapters` (memory, mongo, redis).
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.memory
+import line.adapters.mongo as mongo_adapter
+import line.adapters.redis as redis_adapter
+import line.core
+import line.runtime
+import std.strings
+import std.testing
+import std.time
+
+fun ExpectErrKind(t: ^testing.Test, err: core.Error, expected: core.ErrorKind, code: String) {
+	if err.kind.ToString() != expected.ToString() {
+		t.Fail("expected error kind " + expected.ToString() + ", got " + err.ToString())
+		return
+	}
+	if code.Len() > 0 && err.code != code {
+		t.Fail("expected error code " + code + ", got " + err.code)
+	}
+}
+
+@Test
+fun TestMemoryStoreEpochFencing(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep1 = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("claim epoch 1 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ep1 == 1, "expected ep1 == 1")
+
+	let ep2 = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("claim epoch 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ep2 == 2, "expected ep2 == 2")
+
+	// Independent shard starts at 1.
+	let shard2Ep1 = match store.ClaimEpoch(2) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("claim shard 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(shard2Ep1 == 1, "expected shard 2 ep1 == 1")
+
+	// Stale epoch 1 on shard 1 must be fenced.
+	let staleIntent = core.TxIntent{
+		shardId: 1
+		epoch: 1
+		actorId: 100
+		requestId: 1
+		command: "ping"
+		body: ""
+	}
+	let keys = [core.EntityKey.New("player", 100)]
+	match store.ExecuteTx(staleIntent, keys, (_ctx) => .Ok("pong")) {
+		.Ok(_) => t.Fail("expected stale epoch to be fenced")
+		.Err(e) => ExpectErrKind(t, e, .Fenced, "stale-epoch")
+	}
+}
+
+@Test
+fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let pKey = core.EntityKey.New("player", 10)
+	let gKey = core.EntityKey.New("guild", 20)
+	let mKey = core.EntityKey.New("match", 30)
+	let keys = [pKey, gKey, mKey]
+
+	let intent = core.TxIntent{
+		shardId: 1
+		epoch: ep
+		actorId: 10
+		requestId: 1001
+		command: "buy_pass"
+		body: "tier=gold"
+	}
+
+	let execCount = box 0
+	let res1 = match store.ExecuteTx(intent, keys, (ctx) => {
+		*execCount += 1
+		try ctx.PutRaw(pKey, "gold=90")
+		try ctx.PutRaw(gKey, "treasury=10")
+		try ctx.PutRaw(mKey, "slots=1")
+		try ctx.EmitPlayerEvent(11, "gift_notify", "from=10")
+		try ctx.EmitOutbox("billing", "player=10;amount=10")
+		.Ok("bought")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("tx1 failed: " + e.ToString())
+			return
+		}
+	}
+
+	t.Assert(!res1.replayed, "tx1 should not be replayed")
+	t.Assert(res1.receipt.ok, "tx1 receipt should be ok")
+	t.Assert(res1.receipt.reply == "bought", "tx1 reply mismatch")
+	t.Assert(res1.playerEvents.Len() == 1, "tx1 should emit 1 playerEvent")
+	t.Assert(res1.playerEvents[0].targetPlayerId == 11, "playerEvent target mismatch")
+	t.Assert(res1.playerEvents[0].name == "gift_notify", "playerEvent name mismatch")
+	t.Assert(*execCount == 1, "execCount should be 1")
+
+	// Verify all 3 entities persisted with version 1.
+	match mem.InspectEntity(pKey) {
+		.Some(s) => t.Assert(s.version == 1 && s.data == "gold=90", "player snapshot mismatch")
+		.None => t.Fail("missing player entity")
+	}
+	match mem.InspectEntity(gKey) {
+		.Some(s) => t.Assert(s.version == 1 && s.data == "treasury=10", "guild snapshot mismatch")
+		.None => t.Fail("missing guild entity")
+	}
+	match mem.InspectEntity(mKey) {
+		.Some(s) => t.Assert(s.version == 1 && s.data == "slots=1", "match snapshot mismatch")
+		.None => t.Fail("missing match entity")
+	}
+
+	// Idempotent replay: must NOT invoke run(ctx), must return replayed=true AND playerEvents.
+	let res2 = match store.ExecuteTx(intent, keys, (_ctx) => {
+		*execCount += 1
+		.Ok("should-not-run")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("replay failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(res2.replayed, "tx2 should be replayed")
+	t.Assert(res2.receipt.ok, "tx2 receipt ok")
+	t.Assert(res2.receipt.reply == "bought", "tx2 reply mismatch")
+	t.Assert(res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10", "tx2 playerEvents replay mismatch")
+	t.Assert(*execCount == 1, "replay must not re-execute run(ctx)")
+
+	// Reusing (actorId, requestId) with different body must fail with id-reused.
+	var badBodyIntent = intent
+	badBodyIntent.body = "tier=platinum"
+	match store.ExecuteTx(badBodyIntent, keys, (_ctx) => .Ok("nope")) {
+		.Ok(_) => t.Fail("expected id-reused error on body mismatch")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
+	}
+
+	// Reusing (actorId, requestId) with different command must fail with id-reused.
+	var badCmdIntent = intent
+	badCmdIntent.command = "refund_pass"
+	match store.ExecuteTx(badCmdIntent, keys, (_ctx) => .Ok("nope")) {
+		.Ok(_) => t.Fail("expected id-reused error on command mismatch")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
+	}
+
+	// Outbox FIFO fetch & ack.
+	let outbox = match store.FetchOutbox(1, 10) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("fetch outbox failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(outbox.Len() == 1, "expected 1 outbox record")
+	t.Assert(outbox[0].topic == "billing" && outbox[0].payload == "player=10;amount=10", "outbox content mismatch")
+
+	match store.AckOutbox([outbox[0].id]) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("ack outbox failed: " + e.ToString())
+	}
+	let afterAck = match store.FetchOutbox(1, 10) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(afterAck.Len() == 0, "expected 0 outbox records after ack")
+}
+
+@Test
+fun TestMemoryStoreRejectionRollbackAndAbort(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pKey = core.EntityKey.New("player", 50)
+	let gKey = core.EntityKey.New("guild", 60)
+	let keys = [pKey, gKey]
+
+	// Seed initial state.
+	let seedIntent = core.TxIntent{
+		shardId: 1
+		epoch: ep
+		actorId: 50
+		requestId: 1
+		command: "init"
+		body: ""
+	}
+	_ = match store.ExecuteTx(seedIntent, keys, (ctx) => {
+		try ctx.PutRaw(pKey, "gold=5")
+		try ctx.PutRaw(gKey, "members=1")
+		.Ok("ok")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	// Business rejection after mutating drafts + emitting events must roll back ALL mutations/outbox/events,
+	// while committing a rejected receipt.
+	let rejIntent = core.TxIntent{
+		shardId: 1
+		epoch: ep
+		actorId: 50
+		requestId: 2
+		command: "spend"
+		body: "100"
+	}
+	let rejRes = match store.ExecuteTx(rejIntent, keys, (ctx) => {
+		try ctx.PutRaw(pKey, "gold=-95")
+		try ctx.PutRaw(gKey, "members=2")
+		try ctx.EmitPlayerEvent(50, "nope", "x")
+		try ctx.EmitOutbox("audit", "should-not-commit")
+		.Err(core.Error.Rejected("insufficient-gold", "not enough gold"))
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("expected rejected receipt, got err: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!rejRes.replayed, "rejected tx should not be replayed")
+	t.Assert(!rejRes.receipt.ok, "rejected receipt ok must be false")
+	t.Assert(rejRes.receipt.errorCode == "insufficient-gold", "rejected errorCode mismatch")
+	t.Assert(rejRes.playerEvents.Len() == 0, "rejected tx must not emit playerEvents")
+
+	// Entities must remain untouched at version 1.
+	match mem.InspectEntity(pKey) {
+		.Some(s) => t.Assert(s.version == 1 && s.data == "gold=5", "player should be rolled back")
+		.None => t.Fail("missing player")
+	}
+	match mem.InspectEntity(gKey) {
+		.Some(s) => t.Assert(s.version == 1 && s.data == "members=1", "guild should be rolled back")
+		.None => t.Fail("missing guild")
+	}
+	let outbox = match store.FetchOutbox(1, 10) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(outbox.Len() == 0, "outbox should be empty on rejection")
+
+	// Replaying the rejected request returns the rejected receipt.
+	let rejReplay = match store.ExecuteTx(rejIntent, keys, (_ctx) => .Ok("must-not-run")) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(rejReplay.replayed && !rejReplay.receipt.ok && rejReplay.receipt.errorCode == "insufficient-gold", "rejected replay mismatch")
+
+	// Non-rejected error aborts WITHOUT storing a receipt so retry succeeds.
+	let retryIntent = core.TxIntent{
+		shardId: 1
+		epoch: ep
+		actorId: 50
+		requestId: 3
+		command: "add"
+		body: "5"
+	}
+	match store.ExecuteTx(retryIntent, [pKey], (_ctx) => .Err(core.Error.Retryable("temp", "try again"))) {
+		.Ok(_) => t.Fail("expected retryable error")
+		.Err(e) => ExpectErrKind(t, e, .Retryable, "temp")
+	}
+	let retryOk = match store.ExecuteTx(retryIntent, [pKey], (ctx) => {
+		try ctx.PutRaw(pKey, "gold=10")
+		.Ok("added")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("retry after abort failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!retryOk.replayed && retryOk.receipt.ok && retryOk.receipt.reply == "added", "retry after abort mismatch")
+}
+
+@Test
+fun TestMemoryStoreConcurrentCasRace(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let counterKey = core.EntityKey.New("counter", 1)
+	let workers = 8
+	let done = Channel[I64].New(workers)
+
+	var w = 0
+	for w < workers {
+		let workerId = w + 1
+		_ = spawn {
+			let intent = core.TxIntent{
+				shardId: 1
+				epoch: ep
+				actorId: workerId
+				requestId: 1
+				command: "inc"
+				body: ""
+			}
+			var attempts = 0
+			for attempts < 50 {
+				attempts += 1
+				match store.ExecuteTx(intent, [counterKey], (ctx) => {
+					let cur = match try ctx.GetRaw(counterKey) {
+						.Some(s) => I64.Parse(s) ?? 0
+						.None => 0
+					}
+					try ctx.PutRaw(counterKey, (cur + 1).ToString())
+					.Ok("ok")
+				}) {
+					.Ok(_) => break
+					.Err(e) => {
+						if !e.IsRetryable() { break }
+					}
+				}
+			}
+			_ = done.TrySend(workerId)
+		}
+		w += 1
+	}
+
+	var completed = 0
+	for completed < workers {
+		_ = <-done
+		completed += 1
+	}
+
+	match mem.InspectEntity(counterKey) {
+		.Some(s) => {
+			t.Assert(s.version == workers && s.data == workers.ToString(), "CAS counter mismatch: got " + s.data)
+		}
+		.None => t.Fail("counter entity missing")
+	}
+}
+
+@Test
+fun TestMemoryCoordinatorLeaseRouteTicketHost(t: ^testing.Test) {
+	let mem = memory.MemoryCoordinator.New()
+	let coord = mem.Coordinator()
+	defer {
+		coord.Close()
+	}
+
+	// 1. Leases: acquire, idempotent re-acquire, reject other, renew, release, expiry.
+	let ok1 = match coord.AcquireLease(1, "node-a", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(ok1, "node-a acquire failed")
+
+	let okSame = match coord.AcquireLease(1, "node-a", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okSame, "node-a idempotent re-acquire failed")
+
+	let okOther = match coord.AcquireLease(1, "node-b", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!okOther, "node-b should be blocked")
+
+	let renOther = match coord.RenewLease(1, "node-b", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!renOther, "node-b renew must fail")
+
+	let renOwner = match coord.RenewLease(1, "node-a", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(renOwner, "node-a renew failed")
+
+	// Wrong owner release does not drop lease.
+	_ = match coord.ReleaseLease(1, "node-b") {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let stillBlocked = match coord.AcquireLease(1, "node-b", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!stillBlocked, "wrong owner release must not free lease")
+
+	// Owner release frees lease immediately.
+	_ = match coord.ReleaseLease(1, "node-a") {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let okTakeover = match coord.AcquireLease(1, "node-b", 40) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okTakeover, "node-b takeover after release failed")
+
+	// Wait for monotonic expiry.
+	time.SleepMillis(60)
+	let renExpired = match coord.RenewLease(1, "node-b", 80) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!renExpired, "expired lease must not renew")
+
+	// 2. Presence route: bind, lookup, session-checked detach.
+	let route = runtime.PlayerRoute{
+		playerId: 7
+		shardId: 1
+		sessionId: 42
+		gatewayAddr: "gw-1:7000"
+	}
+	_ = match coord.BindRoute(7, route, 5000) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match coord.LookupRoute(7) {
+		.Ok(.Some(r)) => t.Assert(r.sessionId == 42 && r.gatewayAddr == "gw-1:7000", "route lookup mismatch")
+		.Ok(.None) => t.Fail("expected route")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Stale session detach must not remove session 42.
+	_ = match coord.DetachRoute(7, 41) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match coord.LookupRoute(7) {
+		.Ok(.Some(r)) => t.Assert(r.sessionId == 42, "stale detach modified route")
+		.Ok(.None) => t.Fail("stale detach removed active route")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	// Matching session detach removes it.
+	_ = match coord.DetachRoute(7, 42) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match coord.LookupRoute(7) {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("expected route detached")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. Single-use tickets + concurrent redemption race.
+	let ticket = runtime.TicketRecord{
+		token: "tok-single-use"
+		kind: "scene"
+		playerId: 7
+		targetId: 99
+		targetAddr: "scene-1:7200"
+		meta: "slot=1"
+	}
+	_ = match coord.IssueTicket(ticket, 5000) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let racers = 8
+	let wins = Channel[I64].New(racers)
+	var r = 0
+	for r < racers {
+		_ = spawn {
+			let won = match coord.RedeemTicket("tok-single-use") {
+				.Ok(.Some(rec)) => if rec.targetId == 99 { 1 } else { 0 }
+				_ => 0
+			}
+			_ = wins.TrySend(won)
+		}
+		r += 1
+	}
+	var totalWins = 0
+	var c = 0
+	for c < racers {
+		if let .Some(v) = <-wins {
+			totalWins += v
+		}
+		c += 1
+	}
+	t.Assert(totalWins == 1, "exactly 1 concurrent redeem must succeed")
+
+	// 4. SceneHost capacity registry.
+	let h1 = runtime.SceneHostInfo{
+		hostId: "host-1"
+		advertiseAddr: "10.0.0.1:7200"
+		controlAddr: "10.0.0.1:7201"
+		activeRooms: 3
+		maxRooms: 64
+		draining: false
+	}
+	let h2 = runtime.SceneHostInfo{
+		hostId: "host-2"
+		advertiseAddr: "10.0.0.2:7200"
+		controlAddr: "10.0.0.2:7201"
+		activeRooms: 10
+		maxRooms: 64
+		draining: true
+	}
+	_ = match coord.RegisterHost(h1, 5000) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match coord.RegisterHost(h2, 40) {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let listed1 = match coord.ListHosts() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(listed1.Len() == 2, "expected 2 registered hosts")
+
+	// Wait for host-2 TTL expiry.
+	time.SleepMillis(60)
+	let listed2 = match coord.ListHosts() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(listed2.Len() == 1 && listed2[0].hostId == "host-1", "expected only host-1 after host-2 expiry")
+
+	_ = match coord.RemoveHost("host-1") {
+		.Ok(_) => .()
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let listed3 = match coord.ListHosts() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(listed3.Len() == 0, "expected 0 hosts after remove")
+}
+
+@Test
+fun TestMongoAndRedisConfigAndCodecs(t: ^testing.Test) {
+	// Mongo config defaults must not hardcode 127.0.0.1 and must pass Validate().
+	let mCfg = mongo_adapter.Config.Default()
+	t.Assert(mCfg.host != "127.0.0.1", "mongo default must not be 127.0.0.1")
+	match mCfg.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("mongo default config invalid: " + e.ToString())
+	}
+	// MongoStore.Open is lazy (no TCP dial until first command) -> verifies static wiring.
+	let mStore = match mongo_adapter.MongoStore.Open(mCfg) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("mongo open failed: " + e.ToString())
+			return
+		}
+	}
+	let wrappedStore = mStore.Store()
+	wrappedStore.Close()
+
+	var badMongo = mCfg
+	badMongo.port = 0
+	match badMongo.Validate() {
+		.Ok(_) => t.Fail("expected invalid mongo port")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "mongo-config")
+	}
+
+	// Redis config defaults must not hardcode 127.0.0.1 and must pass Validate().
+	let rCfg = redis_adapter.Config.Default()
+	t.Assert(rCfg.host != "127.0.0.1", "redis default must not be 127.0.0.1")
+	match rCfg.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("redis default config invalid: " + e.ToString())
+	}
+	var badRedis = rCfg
+	badRedis.host = ""
+	match badRedis.Validate() {
+		.Ok(_) => t.Fail("expected invalid redis host")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "redis-config")
+	}
+
+	// Verify Redis binary-safe structured codecs (including delimiters ':', ';', '|', '\n').
+	let route = runtime.PlayerRoute{
+		playerId: 101
+		shardId: 3
+		sessionId: 9001
+		gatewayAddr: "gw:7000|zone;a\nb"
+	}
+	let encRoute = redis_adapter.EncodeRoute(route)
+	t.Assert(encRoute.StartsWith("9001|"), "route must start with sessionId| prefix")
+	let decRoute = match redis_adapter.DecodeRoute(encRoute) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("decode route failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(decRoute.playerId == route.playerId && decRoute.shardId == route.shardId && decRoute.sessionId == route.sessionId && decRoute.gatewayAddr == route.gatewayAddr, "route codec round-trip mismatch")
+
+	let ticket = runtime.TicketRecord{
+		token: "tok:a;b|c"
+		kind: "scene"
+		playerId: 101
+		targetId: 555
+		targetAddr: "host:7200"
+		meta: "k=v;x:y\nz"
+	}
+	let decTicket = match redis_adapter.DecodeTicket(redis_adapter.EncodeTicket(ticket)) {
+		.Ok(tk) => tk
+		.Err(e) => {
+			t.Fail("decode ticket failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(decTicket.token == ticket.token && decTicket.kind == ticket.kind && decTicket.playerId == ticket.playerId && decTicket.targetId == ticket.targetId && decTicket.targetAddr == ticket.targetAddr && decTicket.meta == ticket.meta, "ticket codec round-trip mismatch")
+
+	let host = runtime.SceneHostInfo{
+		hostId: "scene-host-0"
+		advertiseAddr: "10.1.2.3:7200"
+		controlAddr: "10.1.2.3:7201"
+		activeRooms: 12
+		maxRooms: 128
+		draining: true
+	}
+	let decHost = match redis_adapter.DecodeHost(redis_adapter.EncodeHost(host)) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("decode host failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(decHost.hostId == host.hostId && decHost.advertiseAddr == host.advertiseAddr && decHost.controlAddr == host.controlAddr && decHost.activeRooms == host.activeRooms && decHost.maxRooms == host.maxRooms && decHost.draining == host.draining, "host codec round-trip mismatch")
+}

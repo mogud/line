@@ -1,0 +1,84 @@
+//! Unified error classification across all Line layers.
+//!
+//! Only `.Retryable` errors may be retried automatically by the Scheduler.
+//! Terminal errors (`.Invalid`, `.Rejected`, `.Busy`, `.Fenced`, `.Internal`)
+//! fail fast and never cause infinite retry loops.
+
+pub enum ErrorKind {
+	Invalid
+	Rejected
+	Busy
+	Retryable
+	Fenced
+	Internal
+}
+
+def ErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Invalid => "invalid"
+			.Rejected => "rejected"
+			.Busy => "busy"
+			.Retryable => "retryable"
+			.Fenced => "fenced"
+			.Internal => "internal"
+		}
+	}
+}
+
+pub struct Error {
+	pub kind: ErrorKind
+	pub code: String
+	pub message: String
+}
+
+def Error {
+	pub fun New(kind: ErrorKind, code: String, message: String) -> Error {
+		Error{ kind: kind; code: code; message: message }
+	}
+
+	pub fun Invalid(code: String, message: String) -> Error {
+		Error{ kind: .Invalid; code: code; message: message }
+	}
+
+	pub fun Rejected(code: String, message: String) -> Error {
+		Error{ kind: .Rejected; code: code; message: message }
+	}
+
+	pub fun Busy(code: String, message: String) -> Error {
+		Error{ kind: .Busy; code: code; message: message }
+	}
+
+	pub fun Retryable(code: String, message: String) -> Error {
+		Error{ kind: .Retryable; code: code; message: message }
+	}
+
+	pub fun Fenced(code: String, message: String) -> Error {
+		Error{ kind: .Fenced; code: code; message: message }
+	}
+
+	pub fun Internal(code: String, message: String) -> Error {
+		Error{ kind: .Internal; code: code; message: message }
+	}
+
+	pub fun IsRetryable(self) -> Bool {
+		match self.kind {
+			.Retryable => true
+			_ => false
+		}
+	}
+
+	pub fun IsFenced(self) -> Bool {
+		match self.kind {
+			.Fenced => true
+			_ => false
+		}
+	}
+}
+
+def Error: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return self.kind.ToString() + ":" + self.code }
+		self.kind.ToString() + ":" + self.code + " (" + self.message + ")"
+	}
+}

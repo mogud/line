@@ -1,0 +1,970 @@
+//! Unit and integration tests for `line.runtime` using minimal in-memory stubs.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import line.core
+import line.transport
+import std.testing
+import std.time
+
+// ---------------------------------------------------------------------------
+// Minimal in-memory stub Store & Coordinator for isolated runtime tests
+// ---------------------------------------------------------------------------
+
+struct StubReceiptEntry {
+	receipt: core.Receipt
+	events: List[core.PlayerEvent]
+}
+
+struct StubStoreState {
+	epochs: Map[I64, I64]
+	entities: Map[String, core.Snapshot]
+	receipts: Map[String, StubReceiptEntry]
+	outbox: List[OutboxRecord]
+	failRetryableRemaining: I64
+	forceFenced: Bool
+	txCalls: I64
+}
+
+struct StubStoreHandle {
+	store: Store
+	mu: Mutex[StubStoreState]
+}
+
+fun NewStubStore() -> StubStoreHandle {
+	let mu = Mutex[StubStoreState].New(StubStoreState{
+		epochs: [:]
+		entities: [:]
+		receipts: [:]
+		outbox: []
+		failRetryableRemaining: 0
+		forceFenced: false
+		txCalls: 0
+	})
+
+	let store = Store{
+		claimEpoch: (shardId) => {
+		let next = box 0
+		mu.With((st) => {
+			let cur = st.epochs.Get(shardId) ?? 0
+			*next = cur + 1
+			st.epochs.Set(shardId, *next)
+		})
+		.Ok(*next)
+	}
+		executeTx: (intent, keys, run) => {
+		let result = box Option[TxResult].None
+		let err = box Option[core.Error].None
+		mu.With((st) => {
+			st.txCalls += 1
+			if st.forceFenced {
+				*err = .Some(core.Error.Fenced("fenced-test", "forced fence"))
+				return
+			}
+			let curEpoch = st.epochs.Get(intent.shardId) ?? 0
+			if curEpoch != intent.epoch {
+				*err = .Some(core.Error.Fenced("epoch-mismatch", "stale epoch"))
+				return
+			}
+			if st.failRetryableRemaining > 0 {
+				st.failRetryableRemaining -= 1
+				*err = .Some(core.Error.Retryable("write-conflict", "transient conflict"))
+				return
+			}
+			let rkey = intent.actorId.ToString() + ":" + intent.requestId.ToString()
+			if let .Some(existing) = st.receipts.Get(rkey) {
+				if existing.receipt.command != intent.command || existing.receipt.body != intent.body {
+					*err = .Some(core.Error.Invalid("id-reused", "requestId reused"))
+					return
+				}
+				*result = .Some(TxResult{
+					receipt: existing.receipt
+					playerEvents: existing.events
+					replayed: true
+				})
+				return
+			}
+			let loaded: List[core.Snapshot] = []
+			for k in keys {
+				let ks = k.KeyString()
+				match st.entities.Get(ks) {
+					.Some(s) => loaded.Push(s)
+					.None => loaded.Push(core.Snapshot{
+						key: k
+						version: 0
+						data: ""
+						exists: false
+					})
+				}
+			}
+			let ctx = box core.TxContext.New(loaded)
+			match run(ctx) {
+				.Ok(reply) => {
+					for m in (*ctx).Mutations() {
+						st.entities.Set(m.key.KeyString(), core.Snapshot{
+							key: m.key
+							version: m.nextVersion
+							data: m.data
+							exists: true
+						})
+					}
+					let rec = core.Receipt{
+						actorId: intent.actorId
+						requestId: intent.requestId
+						command: intent.command
+						body: intent.body
+						ok: true
+						reply: reply
+						errorCode: ""
+					}
+					let evs = (*ctx).playerEvents
+					st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: evs })
+					*result = .Some(TxResult{ receipt: rec; playerEvents: evs; replayed: false })
+				}
+				.Err(e) => {
+					match e.kind {
+						.Rejected => {
+							let rec = core.Receipt{
+								actorId: intent.actorId
+								requestId: intent.requestId
+								command: intent.command
+								body: intent.body
+								ok: false
+								reply: e.message
+								errorCode: e.code
+							}
+							let emptyEvs: List[core.PlayerEvent] = []
+							st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: emptyEvs })
+							*result = .Some(TxResult{ receipt: rec; playerEvents: emptyEvs; replayed: false })
+						}
+						_ => {
+							*err = .Some(e)
+						}
+					}
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		match *result {
+			.Some(r) => .Ok(r)
+			.None => .Err(core.Error.Internal("stub-store", "missing tx result"))
+		}
+	}
+		fetchOutbox: (_, _) => {
+		let empty: List[OutboxRecord] = []
+		.Ok(empty)
+	}
+		ackOutbox: (_) => { .Ok(.()) }
+		close: () => {}
+	}
+	StubStoreHandle{ store: store; mu: mu }
+}
+
+struct StubCoordState {
+	leases: Map[I64, String]
+	routes: Map[I64, PlayerRoute]
+	tickets: Map[String, TicketRecord]
+	hosts: Map[String, SceneHostInfo]
+}
+
+struct StubCoordHandle {
+	coord: Coordinator
+	mu: Mutex[StubCoordState]
+}
+
+fun NewStubCoord() -> StubCoordHandle {
+	let mu = Mutex[StubCoordState].New(StubCoordState{
+		leases: [:]
+		routes: [:]
+		tickets: [:]
+		hosts: [:]
+	})
+
+	let coord = Coordinator{
+		acquireLease: (shardId, ownerId, _) => {
+		let ok = box false
+		mu.With((st) => {
+			match st.leases.Get(shardId) {
+				.Some(cur) => {
+					if cur == ownerId {
+						*ok = true
+					}
+				}
+				.None => {
+					st.leases.Set(shardId, ownerId)
+					*ok = true
+				}
+			}
+		})
+		.Ok(*ok)
+	}
+		renewLease: (shardId, ownerId, _) => {
+		let ok = box false
+		mu.With((st) => {
+			if let .Some(cur) = st.leases.Get(shardId) {
+				if cur == ownerId {
+					*ok = true
+				}
+			}
+		})
+		.Ok(*ok)
+	}
+		releaseLease: (shardId, ownerId) => {
+		mu.With((st) => {
+			if let .Some(cur) = st.leases.Get(shardId) {
+				if cur == ownerId {
+					_ = st.leases.Delete(shardId)
+				}
+			}
+		})
+		.Ok(.())
+	}
+		bindRoute: (playerId, route, _) => {
+		mu.With((st) => { st.routes.Set(playerId, route) })
+		.Ok(.())
+	}
+		lookupRoute: (playerId) => {
+		let found = box Option[PlayerRoute].None
+		mu.With((st) => {
+			*found = st.routes.Get(playerId)
+		})
+		.Ok(*found)
+	}
+		detachRoute: (playerId, sessionId) => {
+		mu.With((st) => {
+			if let .Some(cur) = st.routes.Get(playerId) {
+				if cur.sessionId == sessionId {
+					_ = st.routes.Delete(playerId)
+				}
+			}
+		})
+		.Ok(.())
+	}
+		issueTicket: (ticket, _) => {
+		mu.With((st) => { st.tickets.Set(ticket.token, ticket) })
+		.Ok(.())
+	}
+		redeemTicket: (token) => {
+		let found = box Option[TicketRecord].None
+		mu.With((st) => {
+			if let .Some(t) = st.tickets.Get(token) {
+				_ = st.tickets.Delete(token)
+				*found = .Some(t)
+			}
+		})
+		.Ok(*found)
+	}
+		registerHost: (host, _) => {
+		mu.With((st) => { st.hosts.Set(host.hostId, host) })
+		.Ok(.())
+	}
+		listHosts: () => {
+		let out: List[SceneHostInfo] = []
+		mu.With((st) => {
+			for h in st.hosts.Values() {
+				out.Push(h)
+			}
+		})
+		.Ok(out)
+	}
+		removeHost: (hostId) => {
+		mu.With((st) => {
+			_ = st.hosts.Delete(hostId)
+		})
+		.Ok(.())
+	}
+		close: () => {}
+	}
+	StubCoordHandle{ coord: coord; mu: mu }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+@Test
+fun TestConfigHealthAndLogging(t: ^testing.Test) {
+	let netCfg = NetConfig.Default(8080)
+	t.Assert(netCfg.bindHost == "0.0.0.0", "default bindHost must be 0.0.0.0")
+	t.Assert(netCfg.BindAddr() == "0.0.0.0:8080", "default BindAddr mismatch")
+
+	let h = HealthState.New()
+	t.Assert(h.IsLive(), "health should start live")
+	t.Assert(!h.IsReady(), "health should start not ready")
+	h.SetReady(true)
+	t.Assert(h.IsReady(), "health should become ready")
+	h.StartDrain()
+	t.Assert(h.IsDraining(), "health should be draining")
+	t.Assert(!h.IsReady(), "readiness must flip false on drain")
+	h.SetReady(true)
+	t.Assert(!h.IsReady(), "readiness must stay false while draining")
+
+	let fields: Map[String, String] = [:]
+	fields.Set("redis_url", "redis://:supersecret@host:6379")
+	fields.Set("note", "line1\nline2\tval")
+	let line = FormatKV("INFO", "scheduler", "started", fields)
+	t.Assert(line.Contains("redis_url=[REDACTED]"), "sensitive url must be redacted")
+	t.Assert(!line.Contains("supersecret"), "secret value must never appear")
+	t.Assert(line.Contains("\\n") && line.Contains("\\t"), "newlines and tabs must be escaped")
+}
+
+@Test
+fun TestSessionCapacityPreRedeemAndActiveKick(t: ^testing.Test) {
+	let ch = NewStubCoord()
+	let sessions = SessionTable.New(1, 1, 30000)
+	sessions.SetEpoch(7)
+
+	let kicked1 = box atomic.Bool.New(false)
+	let h1 = match sessions.InstallSession(ch.coord, 101, "gw-1:7100", () => { (*kicked1).Store(true) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("install player 101 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(h1.sessionId >> 32 == 7, "sessionId must carry epoch")
+	t.Assert(sessions.ActiveCount() == 1, "active count must be 1")
+
+	// Issue single-use ticket for player 202 while table is full (maxSessions = 1).
+	let ticket202 = TicketRecord{
+		token: "tok-202"
+		kind: "logic"
+		playerId: 202
+		targetId: 1
+		targetAddr: "gw-1:7100"
+		meta: ""
+	}
+	match ch.coord.IssueTicket(ticket202, 10000) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("issue ticket failed: " + e.ToString())
+	}
+
+	// Capacity check MUST fail BEFORE redeeming tok-202.
+	match sessions.LoginWithTicket(ch.coord, 202, "tok-202", "gw-1:7100", () => {}) {
+		.Ok(_) => t.Fail("expected capacity rejection for player 202")
+		.Err(e) => t.Assert(e.code == "session-capacity", "expected session-capacity")
+	}
+
+	// Verify tok-202 was NOT burned!
+	match ch.coord.RedeemTicket("tok-202") {
+		.Ok(.Some(rec)) => t.Assert(rec.playerId == 202, "expected playerId 202")
+		_ => t.Fail("single-use ticket was burned despite capacity rejection")
+	}
+
+	// Same player (101) replacing self MUST succeed even at capacity, and actively kick old conn.
+	let h1New = match sessions.InstallSession(ch.coord, 101, "gw-2:7100", () => {}) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("replace player 101 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert((*kicked1).Load(), "replaced session must have onKick called")
+	t.Assert(h1New.sessionId != h1.sessionId, "replacement must get a new sessionId")
+
+	// Stale Logout from old session MUST NOT remove new session or its Coordinator route.
+	sessions.Logout(ch.coord, 101, h1.sessionId)
+	t.Assert(sessions.IsOnline(101), "stale logout must not remove newer session")
+	match ch.coord.LookupRoute(101) {
+		.Ok(.Some(r)) => t.Assert(r.sessionId == h1New.sessionId, "route must point to new session")
+		_ => t.Fail("stale logout detached newer session route")
+	}
+}
+
+@Test
+fun TestSchedulerSerialRetryAndFencingDrain(t: ^testing.Test) {
+	let sh = NewStubStore()
+	let ch = NewStubCoord()
+	var reg = core.LogicRegistry.New()
+
+	let activeInHandler = box atomic.I64.New(0)
+	let maxConcurrent = box atomic.I64.New(0)
+
+	let trackConcurrency = () => {
+		let cur = (*activeInHandler).FetchAdd(1) + 1
+		if cur > (*maxConcurrent).Load() {
+			(*maxConcurrent).Store(cur)
+		}
+		time.SleepMillis(10)
+		_ = (*activeInHandler).FetchAdd(-1)
+	}
+
+	match reg.RegisterCommand(core.CommandSpec{
+		name: "inc"
+		participants: (actorId, _) => { .Ok([core.EntityKey.New("player", actorId)]) }
+		handle: (ctx, actorId, payload) => {
+		trackConcurrency()
+		let key = core.EntityKey.New("player", actorId)
+		let cur = match try (*ctx).GetRaw(key) {
+			.Some(s) => I64.Parse(s) ?? 0
+			.None => 0
+		}
+		let next = cur + (I64.Parse(payload) ?? 1)
+		try (*ctx).PutRaw(key, next.ToString())
+		.Ok(next.ToString())
+	}
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match reg.RegisterEvent(core.EventSpec{
+		name: "bonus"
+		participants: (targetId, _) => { .Ok([core.EntityKey.New("player", targetId)]) }
+		handle: (ctx, targetId, payload) => {
+		trackConcurrency()
+		let key = core.EntityKey.New("player", targetId)
+		let cur = match try (*ctx).GetRaw(key) {
+			.Some(s) => I64.Parse(s) ?? 0
+			.None => 0
+		}
+		let next = cur + (I64.Parse(payload) ?? 1)
+		try (*ctx).PutRaw(key, next.ToString())
+		.Ok(.())
+	}
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	var cfg = SchedulerConfig.Default()
+	cfg.leaseTtlMs = 2000
+	cfg.leaseRenewMs = 500
+	cfg.maxAttempts = 3
+	cfg.retryBackoffMs = 5
+	cfg.drainTimeoutMs = 2000
+
+	let worker = LogicWorker.New(reg, sh.store)
+	let sched = match Scheduler.New(cfg, ch.coord, sh.store, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let epoch = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(epoch == 1, "first epoch must be 1")
+	t.Assert(sched.health.IsReady(), "scheduler should be ready after Start")
+
+	// Submit concurrent commands and internal events on the SAME player: must serialize!
+	let doneCh = Channel[I64].New(4)
+	_ = spawn {
+		_ = sched.SubmitCommand(1, 1, "inc", "10")
+		_ = doneCh.TrySend(1)
+	}
+	_ = spawn {
+		_ = sched.SubmitEvent(1, 2, "bonus", "5")
+		_ = doneCh.TrySend(1)
+	}
+	_ = spawn {
+		_ = sched.SubmitCommand(1, 3, "inc", "3")
+		_ = doneCh.TrySend(1)
+	}
+	_ = <-doneCh
+	_ = <-doneCh
+	_ = <-doneCh
+	t.Assert((*maxConcurrent).Load() == 1, "same-player commands and events must serialize")
+
+	// Retryable error retries within budget and succeeds.
+	sh.mu.With((st) => {
+		st.failRetryableRemaining = 2
+	})
+	match sched.SubmitCommand(1, 4, "inc", "2") {
+		.Ok(rec) => t.Assert(rec.reply == "20", "expected final reply 20, got: " + rec.reply)
+		.Err(e) => t.Fail("expected retryable command to succeed: " + e.ToString())
+	}
+
+	// Fenced error triggers immediate Drain + DrainHook.
+	let hookCalled = box atomic.Bool.New(false)
+	sched.RegisterDrainHook(() => { (*hookCalled).Store(true) })
+	sh.mu.With((st) => {
+		st.forceFenced = true
+	})
+	match sched.SubmitCommand(1, 5, "inc", "1") {
+		.Ok(_) => t.Fail("expected Fenced error")
+		.Err(e) => t.Assert(e.IsFenced(), "expected ErrorKind.Fenced")
+	}
+
+	// Wait briefly for async Drain triggered by Fenced.
+	var waited = 0
+	for waited < 500 && !(*hookCalled).Load() {
+		time.SleepMillis(10)
+		waited += 10
+	}
+	t.Assert((*hookCalled).Load(), "DrainHook must be called on Fenced")
+	t.Assert(!sched.health.IsReady(), "readiness must be false after Fenced drain")
+}
+
+@Test
+fun TestLogicGatewayLocalAndRemote(t: ^testing.Test) {
+	let sh = NewStubStore()
+	let ch = NewStubCoord()
+	var reg = core.LogicRegistry.New()
+	match reg.RegisterCommand(core.CommandSpec{
+		name: "echo"
+		participants: (actorId, _) => { .Ok([core.EntityKey.New("player", actorId)]) }
+		handle: (_, _, payload) => { .Ok("echo:" + payload) }
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	var scfg = SchedulerConfig.Default()
+	scfg.leaseTtlMs = 2000
+	scfg.leaseRenewMs = 500
+	let sched = match Scheduler.New(scfg, ch.coord, sh.store, LogicWorker.New(reg, sh.store)) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sched.Drain("test-done")
+	}
+
+	var localCfg = GatewayConfig.Default(0)
+	localCfg.net.bindHost = "127.0.0.1"
+	localCfg.net.bindPort = 0
+	let localGw = match LogicGateway.StartLocal(localCfg, ch.coord, sched) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		localGw.Drain()
+	}
+
+	var remoteCfg = GatewayConfig.Default(0)
+	remoteCfg.net.bindHost = "127.0.0.1"
+	remoteCfg.net.bindPort = 0
+	remoteCfg.upstreamAddr = "127.0.0.1:" + localGw.Port().ToString()
+	let remoteGw = match LogicGateway.StartRemote(remoteCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		remoteGw.Drain()
+	}
+
+	let client = match transport.Conn.Dial("127.0.0.1", remoteGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	match client.WriteFrame(core.Frame{ kind: "login"; id: 42; body: "" }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "expected ok login reply")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match client.WriteFrame(core.Frame{ kind: "cmd"; id: 100; body: "echo\nhello world" }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "ok", "expected ok cmd reply")
+			t.Assert(f.id == 100, "expected requestId 100")
+			t.Assert(f.body == "echo:hello world", "expected echo:hello world")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestScenePlacementOptimisticSpread(t: ^testing.Test) {
+	let ch = NewStubCoord()
+	_ = match ch.coord.RegisterHost(SceneHostInfo{
+		hostId: "host-a"
+		advertiseAddr: "10.0.0.1:7200"
+		controlAddr: "10.0.0.1:7200"
+		activeRooms: 0
+		maxRooms: 2
+		draining: false
+	}, 10000) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = match ch.coord.RegisterHost(SceneHostInfo{
+		hostId: "host-b"
+		advertiseAddr: "10.0.0.2:7200"
+		controlAddr: "10.0.0.2:7200"
+		activeRooms: 0
+		maxRooms: 2
+		draining: false
+	}, 10000) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	let noopClient = HostControlClient{
+		prepare: (_, _) => { .Ok(.()) }
+		activate: (_, _) => { .Ok(.()) }
+		release: (_, _) => { .Ok(.()) }
+	}
+	let placement = ScenePlacement.New(PlacementConfig.Default(), ch.coord, noopClient)
+
+	let r1 = match placement.PrepareRoom(1, [10, 20], "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let r2 = match placement.PrepareRoom(2, [30, 40], "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(r1.hostId != r2.hostId, "optimistic load increment must spread rooms across hosts")
+
+	let act = match placement.ActivateRoom(1) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(act.tickets.Len() == 2, "expected 2 scene tickets")
+}
+
+@Test
+fun TestSceneHostAndGatewayEndToEndSettlement(t: ^testing.Test) {
+	let ch = NewStubCoord()
+	let settledCh = Channel[core.RoomOutcome].New(1)
+	let settleAttempts = box atomic.I64.New(0)
+
+	var hostCfg = SceneHostConfig.Default()
+	hostCfg.hostId = "test-host-1"
+	hostCfg.net.bindHost = "127.0.0.1"
+	hostCfg.net.bindPort = 0
+	hostCfg.net.advertiseHost = "127.0.0.1"
+	hostCfg.net.advertisePort = 0
+	hostCfg.heartbeatMs = 200
+	hostCfg.hostTtlMs = 2000
+	hostCfg.settlementMaxAttempts = 4
+	hostCfg.settlementBaseBackoffMs = 10
+
+	let factory: RoomFactory = (res) => {
+		let hp = box 10
+		let hooks = core.RoomHooks{
+			onJoin: (pid, _) => { .Ok("joined:" + pid.ToString()) }
+			onInput: (_, _, payload) => {
+			if payload == "hit" {
+				*hp -= 10
+				return .Ok(.Some("hp:" + (*hp).ToString()))
+			}
+			.Ok(.Some("echo:" + payload))
+		}
+			onTick: (_) => {
+			if *hp <= 0 {
+				return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "win" })
+			}
+			.None
+		}
+			onLeave: (_) => {}
+		}
+		core.RoomEngine.New(core.RoomConfig{
+			roomId: res.roomId
+			tickMs: 20
+			maxDurationMs: 5000
+			players: res.players
+		}, hooks)
+	}
+
+	let host = match SceneHost.Start(hostCfg, ch.coord, factory, (outcome) => {
+		let n = (*settleAttempts).FetchAdd(1) + 1
+		if n == 1 { return .Err(core.Error.Retryable("transient-sched", "retry me")) }
+		_ = settledCh.TrySend(outcome)
+		.Ok(.())
+	}) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		host.Drain()
+	}
+
+	var sgCfg = GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sg = match SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sg.Drain()
+	}
+
+	let placement = ScenePlacement.New(PlacementConfig.Default(), ch.coord, host.ControlClient())
+	_ = match placement.PrepareRoom(700, [55], "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let activated = match placement.ActivateRoom(700) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let token = activated.tickets.Get(55) ?? ""
+	t.Assert(token.Len() > 0, "expected scene ticket for player 55")
+
+	let client = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	// Enter room through SceneGateway -> Mux -> SceneHost.
+	let enterBody = activated.advertiseAddr + "\n55\n" + token
+	match client.WriteFrame(core.Frame{ kind: "enter"; id: 700; body: enterBody }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "bound", "expected bound frame, got: " + f.kind)
+			t.Assert(f.body.Contains("joined:55"), "expected join snapshot, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Send fatal hit input -> room replies state then seals on next tick.
+	match client.WriteFrame(core.Frame{ kind: "in"; id: 1; body: "hit" }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "state", "expected state frame, got: " + f.kind)
+			t.Assert(f.body.Contains("hp:0"), "expected hp:0 state, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "sealed", "expected sealed frame, got: " + f.kind)
+			t.Assert(f.body.Contains("finished"), "expected finished sealed frame, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Verify settlement retried transient failure and delivered RoomOutcome.
+	match <-settledCh {
+		.Some(out) => {
+			t.Assert(out.roomId == 700, "expected roomId 700")
+			t.Assert(out.reason == "finished", "expected finished reason")
+			t.Assert(out.settlementPayload == "win", "expected win payload")
+			t.Assert((*settleAttempts).Load() == 2, "expected 2 settlement attempts")
+		}
+		.None => t.Fail("settlement channel closed unexpectedly")
+	}
+}
+
+@Test
+fun TestSceneHostReconnectPreservesNewStream(t: ^testing.Test) {
+	let ch = NewStubCoord()
+	var hostCfg = SceneHostConfig.Default()
+	hostCfg.hostId = "reconnect-host"
+	hostCfg.net.bindHost = "127.0.0.1"
+	hostCfg.net.bindPort = 0
+	hostCfg.net.advertiseHost = "127.0.0.1"
+	hostCfg.net.advertisePort = 0
+	hostCfg.heartbeatMs = 200
+	hostCfg.hostTtlMs = 2000
+
+	let factory: RoomFactory = (res) => {
+		let sealed = box false
+		let hooks = core.RoomHooks{
+			onJoin: (pid, _) => { .Ok("snap:" + pid.ToString()) }
+			onInput: (_, _, payload) => {
+			if payload == "finish" {
+				*sealed = true
+				return .Ok(.Some("finishing"))
+			}
+			.Ok(.Some("ack:" + payload))
+		}
+			onTick: (_) => {
+			if *sealed {
+				return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "ok" })
+			}
+			.None
+		}
+			onLeave: (_) => {}
+		}
+		core.RoomEngine.New(core.RoomConfig{
+			roomId: res.roomId
+			tickMs: 20
+			maxDurationMs: 5000
+			players: res.players
+		}, hooks)
+	}
+
+	let host = match SceneHost.Start(hostCfg, ch.coord, factory, (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		host.Drain()
+	}
+
+	var sgCfg = GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sg = match SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sg.Drain()
+	}
+
+	let placement = ScenePlacement.New(PlacementConfig.Default(), ch.coord, host.ControlClient())
+	_ = match placement.PrepareRoom(701, [77], "") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let activated = match placement.ActivateRoom(701) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let tok1 = activated.tickets.Get(77) ?? ""
+
+	// Issue a second single-use ticket for player 77 reconnect.
+	let tok2 = "scene:reconnect:701:77"
+	match ch.coord.IssueTicket(TicketRecord{
+		token: tok2
+		kind: "scene"
+		playerId: 77
+		targetId: 701
+		targetAddr: activated.advertiseAddr
+		meta: hostCfg.hostId
+	}, 10000) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 1st connection binds (epoch 1).
+	let c1 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c1.Close()
+	}
+	_ = c1.WriteFrame(core.Frame{
+		kind: "enter"
+		id: 701
+		body: activated.advertiseAddr + "\n77\n" + tok1
+	})
+	match c1.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound", "c1 expected bound")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 2nd connection reconnects (epoch 2), kicking c1.
+	let c2 = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c2.Close()
+	}
+	_ = c2.WriteFrame(core.Frame{
+		kind: "enter"
+		id: 701
+		body: activated.advertiseAddr + "\n77\n" + tok2
+	})
+	match c2.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "bound", "c2 expected bound")
+			t.Assert(f.body.StartsWith("2\n"), "c2 expected epoch 2, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Close c1 and wait briefly so c1's Unbind(77, 1) is processed by runRoomLoop.
+	c1.Close()
+	time.SleepMillis(30)
+
+	// c2 MUST still receive state and sealed frames (c1's stale Unbind must not wipe c2).
+	_ = c2.WriteFrame(core.Frame{ kind: "in"; id: 1; body: "finish" })
+	match c2.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "state", "c2 expected state after reconnect, got: " + f.kind)
+			t.Assert(f.body.Contains("finishing"), "c2 expected finishing state")
+		}
+		.Err(e) => t.Fail("c2 state read failed: " + e.ToString())
+	}
+	match c2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "sealed", "c2 expected sealed after reconnect, got: " + f.kind)
+		.Err(e) => t.Fail("c2 sealed read failed: " + e.ToString())
+	}
+}

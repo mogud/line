@@ -1,0 +1,109 @@
+//! Stateful in-game boss arena room built on `core.RoomEngine` and `core.RoomHooks`.
+
+import line.core
+import std.json
+
+struct BossRoomState {
+	roomId: I64
+	guildId: I64
+	players: List[I64]
+	bossHp: I64
+	maxBossHp: I64
+	rewardGold: I64
+	damageByPlayer: Map[I64, I64]
+	connected: Set[I64]
+}
+
+fun EncodeRoomSnapshot(st: ^BossRoomState, slot: I64) -> String {
+	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "roomId"; val: box json.JsonValue.Int(st.roomId) }, json.JsonEntry{ key: "slot"; val: box json.JsonValue.Int(slot) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(st.bossHp) }, json.JsonEntry{ key: "maxBossHp"; val: box json.JsonValue.Int(st.maxBossHp) }])
+	obj.Stringify()
+}
+
+fun EncodeAttackAck(st: ^BossRoomState, playerId: I64, seq: I64, damage: I64) -> String {
+	let totalDmg = st.damageByPlayer.Get(playerId) ?? 0
+	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "roomId"; val: box json.JsonValue.Int(st.roomId) }, json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(playerId) }, json.JsonEntry{ key: "seq"; val: box json.JsonValue.Int(seq) }, json.JsonEntry{ key: "damage"; val: box json.JsonValue.Int(damage) }, json.JsonEntry{ key: "totalDamage"; val: box json.JsonValue.Int(totalDmg) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(st.bossHp) }])
+	obj.Stringify()
+}
+
+pub fun EncodeAttackInput(damage: I64) -> String {
+	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "action"; val: box json.JsonValue.Str("attack") }, json.JsonEntry{ key: "damage"; val: box json.JsonValue.Int(damage) }])
+	obj.Stringify()
+}
+
+/// Constructs an in-memory boss fight room powered by `core.RoomEngine`.
+pub fun NewArenaRoom(roomId: I64, guildId: I64, players: List[I64], bossHp: I64, rewardGold: I64, tickMs: I64, maxDurationMs: I64) -> core.RoomEngine ! core.Error {
+	if bossHp <= 0 {
+		return .Err(core.Error.Invalid("boss-hp", "bossHp must be positive"))
+	}
+	if guildId <= 0 {
+		return .Err(core.Error.Invalid("guild-id", "guildId must be positive"))
+	}
+	if rewardGold < 0 {
+		return .Err(core.Error.Invalid("reward-gold", "rewardGold must be non-negative"))
+	}
+
+	let st = box BossRoomState{
+		roomId: roomId
+		guildId: guildId
+		players: CloneIntList(players)
+		bossHp: bossHp
+		maxBossHp: bossHp
+		rewardGold: rewardGold
+		damageByPlayer: [:]
+		connected: Set.New()
+	}
+
+	let hooks = core.RoomHooks{
+		onJoin: (playerId, slot) => {
+		st.connected.Add(playerId)
+		.Ok(EncodeRoomSnapshot(st, slot))
+	}
+		onInput: (playerId, seq, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let action = try ReqStr(obj, "action")
+		if action != "attack" {
+			return .Err(core.Error.Invalid("unknown-action", "unsupported room action: " + action))
+		}
+		let dmg = try ReqInt(obj, "damage")
+		if dmg <= 0 || dmg > 1000 {
+			return .Err(core.Error.Invalid("invalid-damage", "damage must be in 1..1000"))
+		}
+		if st.bossHp > 0 {
+			st.bossHp -= dmg
+			if st.bossHp < 0 {
+				st.bossHp = 0
+			}
+		}
+		let prev = st.damageByPlayer.Get(playerId) ?? 0
+		st.damageByPlayer.Set(playerId, prev + dmg)
+		.Ok(.Some(EncodeAttackAck(st, playerId, seq, dmg)))
+	}
+		onTick: (_elapsedMs) => {
+		if st.bossHp <= 0 {
+			let settlement = EncodeSettlement(SettlementPayload{
+				matchId: st.roomId
+				guildId: st.guildId
+				players: CloneIntList(st.players)
+				rewardGold: st.rewardGold
+				reason: "boss_defeated"
+			})
+			return .Some(core.RoomOutcome{
+				roomId: st.roomId
+				reason: "boss_defeated"
+				settlementPayload: settlement
+			})
+		}
+		.None
+	}
+		onLeave: (playerId) => {
+		_ = st.connected.Delete(playerId)
+	}
+	}
+
+	core.RoomEngine.New(core.RoomConfig{
+		roomId: roomId
+		tickMs: tickMs
+		maxDurationMs: maxDurationMs
+		players: CloneIntList(players)
+	}, hooks)
+}

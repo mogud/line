@@ -1,0 +1,14 @@
+//! Line v2: dual-channel game server framework.
+//!
+//! - `line.core`: pure, zero-I/O abstractions (error, protocol, mailbox, multi-entity UoW, logic, scene).
+//! - `line.transport`: persistent length-prefixed TCP connections and backpressure-isolated multiplexing.
+//! - `line.runtime`: reusable process runtimes (LogicGateway, Scheduler, LogicWorker, ScenePlacement, SceneGateway, SceneHost).
+//! - `line.adapters`: pluggable storage & coordination adapters (memory, mongo, redis).
+
+import line.core
+
+pub const VERSION: String = "0.1.0"
+
+pub fun MaxTxEntities() -> I64 {
+	core.MAX_TX_ENTITIES
+}

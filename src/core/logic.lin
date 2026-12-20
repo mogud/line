@@ -1,0 +1,79 @@
+//! Out-of-game logic command and serial player event registry.
+//!
+//! Business code registers pure handlers here; the framework handles
+//! queueing, fencing, idempotency, transaction loading, and atomic commit.
+
+pub type ParticipantResolver = (I64, String) -> List[EntityKey] ! Error
+pub type CommandHandler = (^TxContext, I64, String) -> String ! Error
+pub type EventHandler = (^TxContext, I64, String) -> Unit ! Error
+
+pub struct CommandSpec {
+	pub name: String
+	pub participants: ParticipantResolver
+	pub handle: CommandHandler
+}
+
+pub struct EventSpec {
+	pub name: String
+	pub participants: ParticipantResolver
+	pub handle: EventHandler
+}
+
+pub struct LogicRegistry {
+	commands: Map[String, CommandSpec]
+	events: Map[String, EventSpec]
+}
+
+def LogicRegistry {
+	pub fun New() -> LogicRegistry {
+		LogicRegistry{ commands: [:]; events: [:] }
+	}
+
+	pub fun RegisterCommand(var self, spec: CommandSpec) -> Unit ! Error {
+		if spec.name.Len() == 0 {
+			return .Err(Error.Invalid("command-name", "command name must not be empty"))
+		}
+		if let .Some(_) = self.commands.Get(spec.name) {
+			return .Err(Error.Invalid("duplicate-command", "command already registered: " + spec.name))
+		}
+		self.commands.Set(spec.name, spec)
+		.Ok(.())
+	}
+
+	pub fun RegisterEvent(var self, spec: EventSpec) -> Unit ! Error {
+		if spec.name.Len() == 0 {
+			return .Err(Error.Invalid("event-name", "event name must not be empty"))
+		}
+		if let .Some(_) = self.events.Get(spec.name) {
+			return .Err(Error.Invalid("duplicate-event", "event already registered: " + spec.name))
+		}
+		self.events.Set(spec.name, spec)
+		.Ok(.())
+	}
+
+	pub fun FindCommand(self, name: String) -> ?CommandSpec {
+		self.commands.Get(name)
+	}
+
+	pub fun FindEvent(self, name: String) -> ?EventSpec {
+		self.events.Get(name)
+	}
+
+	pub fun ResolveCommandKeys(self, name: String, actorId: I64, payload: String) -> List[EntityKey] ! Error {
+		let spec = match self.commands.Get(name) {
+			.Some(s) => s
+			.None => return .Err(Error.Invalid("unknown-command", "unregistered command: " + name))
+		}
+		let raw = try spec.participants(actorId, payload)
+		ValidateParticipants(raw)
+	}
+
+	pub fun ResolveEventKeys(self, name: String, targetPlayerId: I64, payload: String) -> List[EntityKey] ! Error {
+		let spec = match self.events.Get(name) {
+			.Some(s) => s
+			.None => return .Err(Error.Invalid("unknown-event", "unregistered event: " + name))
+		}
+		let raw = try spec.participants(targetPlayerId, payload)
+		ValidateParticipants(raw)
+	}
+}

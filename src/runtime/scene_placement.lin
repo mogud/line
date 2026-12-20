@@ -1,0 +1,272 @@
+//! Independent ScenePlacement controller.
+//!
+//! Selects healthy SceneHosts from `Coordinator`, applies optimistic local load
+//! increments (preventing thundering-herd pileups between host heartbeats),
+//! tracks reservations with monotonic relative TTLs (zero cross-host wall-clock
+//! assumptions), and issues single-use scene entry tickets.
+
+import line.core
+import std.time
+
+/// Reservation request sent from ScenePlacement to a chosen SceneHost.
+pub struct RoomReservation {
+	pub roomId: I64
+	pub hostId: String
+	pub advertiseAddr: String
+	pub controlAddr: String
+	pub ttlMs: I64
+	pub players: List[I64]
+	pub meta: String
+}
+
+/// Result of activating a reserved room: issued single-use tickets per player.
+pub struct ActivatedRoom {
+	pub roomId: I64
+	pub hostId: String
+	pub advertiseAddr: String
+	pub tickets: Map[I64, String]
+}
+
+/// Transport-agnostic control callbacks to communicate with a SceneHost.
+/// Works both in-process (for tests / co-located mode) and over network RPC.
+pub struct HostControlClient {
+	/// Reserves a room slot on the target host for a relative `ttlMs`.
+	pub prepare: (SceneHostInfo, RoomReservation) -> Unit ! core.Error
+	/// Activates a previously reserved room on the target host.
+	pub activate: (SceneHostInfo, I64) -> Unit ! core.Error
+	/// Releases an unactivated reservation on the target host (rollback).
+	pub release: (SceneHostInfo, I64) -> Unit ! core.Error
+}
+
+struct LocalHold {
+	roomId: I64
+	hostId: String
+	host: SceneHostInfo
+	players: List[I64]
+	expiresAtNs: I64
+	activated: Bool
+}
+
+struct PlacementState {
+	nextTokenSeq: I64
+	holds: Map[I64, LocalHold]
+	optimisticLoad: Map[String, I64]
+}
+
+/// Evicts expired unactivated holds using local monotonic `NowNanos`.
+fun PruneExpiredLocked(st: ^PlacementState, nowNs: I64) {
+	let expiredIds: List[I64] = []
+	for rid in st.holds.Keys() {
+		if let .Some(h) = st.holds.Get(rid) {
+			if !h.activated && nowNs >= h.expiresAtNs {
+				expiredIds.Push(rid)
+			}
+		}
+	}
+	for rid in expiredIds {
+		if let .Some(h) = st.holds.Get(rid) {
+			let cur = st.optimisticLoad.Get(h.hostId) ?? 0
+			if cur <= 1 {
+				_ = st.optimisticLoad.Delete(h.hostId)
+			} else {
+				st.optimisticLoad.Set(h.hostId, cur - 1)
+			}
+			_ = st.holds.Delete(rid)
+		}
+	}
+}
+
+/// Independent scene placement controller.
+pub struct ScenePlacement {
+	pub cfg: PlacementConfig
+	coord: Coordinator
+	hostClient: HostControlClient
+	mu: Mutex[PlacementState]
+}
+
+def ScenePlacement {
+	pub fun New(cfg: PlacementConfig, coord: Coordinator, hostClient: HostControlClient) -> ScenePlacement {
+		ScenePlacement{
+			cfg: cfg
+			coord: coord
+			hostClient: hostClient
+			mu: Mutex[PlacementState].New(PlacementState{ nextTokenSeq: 1; holds: [:]; optimisticLoad: [:] })
+		}
+	}
+
+	/// Selects the least-loaded non-draining host (accounting for optimistic local
+	/// reservations), sends `Prepare` with a relative TTL, and records the hold.
+	pub fun PrepareRoom(self, roomId: I64, players: List[I64], meta: String) -> RoomReservation ! core.Error {
+		if roomId <= 0 || players.Len() == 0 {
+			return .Err(core.Error.Invalid("prepare-room", "roomId > 0 and non-empty players required"))
+		}
+		let hosts = try self.coord.ListHosts()
+		if hosts.Len() == 0 {
+			return .Err(core.Error.Busy("no-scene-hosts", "no scene hosts registered"))
+		}
+
+		let nowNs = time.NowNanos()
+		let chosenOpt = box Option[SceneHostInfo].None
+		let dupErr = box Option[core.Error].None
+
+		self.mu.With((st) => {
+			PruneExpiredLocked(st, nowNs)
+			if let .Some(_) = st.holds.Get(roomId) {
+				*dupErr = .Some(core.Error.Invalid("room-already-reserved", "room already has an active hold"))
+				return
+			}
+			var bestLoad: I64 = -1
+			for h in hosts {
+				if h.draining || h.maxRooms <= 0 { continue }
+				let opt = st.optimisticLoad.Get(h.hostId) ?? 0
+				let effective = h.activeRooms + opt
+				if effective >= h.maxRooms { continue }
+				if bestLoad < 0 || effective < bestLoad {
+					bestLoad = effective
+					*chosenOpt = .Some(h)
+				}
+			}
+			if let .Some(chosen) = *chosenOpt {
+				// Optimistically increment local load immediately to prevent thundering herd.
+				let cur = st.optimisticLoad.Get(chosen.hostId) ?? 0
+				st.optimisticLoad.Set(chosen.hostId, cur + 1)
+				st.holds.Set(roomId, LocalHold{
+					roomId: roomId
+					hostId: chosen.hostId
+					host: chosen
+					players: players
+					expiresAtNs: nowNs + self.cfg.reservationTtlMs * 1000000
+					activated: false
+				})
+			}
+		})
+
+		if let .Some(e) = *dupErr {
+			return .Err(e)
+		}
+		let chosen = match *chosenOpt {
+			.Some(h) => h
+			.None => return .Err(core.Error.Busy("scene-capacity", "all scene hosts full or draining"))
+		}
+
+		let res = RoomReservation{
+			roomId: roomId
+			hostId: chosen.hostId
+			advertiseAddr: chosen.advertiseAddr
+			controlAddr: chosen.controlAddr
+			ttlMs: self.cfg.reservationTtlMs
+			players: players
+			meta: meta
+		}
+
+		// Call host Prepare OUTSIDE the mutex. Roll back optimistic hold on failure.
+		match self.hostClient.prepare(chosen, res) {
+			.Ok(_) => .Ok(res)
+			.Err(e) => {
+				_ = self.removeHold(roomId)
+				.Err(e)
+			}
+		}
+	}
+
+	/// Activates a reserved room on its SceneHost and issues single-use scene tickets
+	/// for every participating player with relative `ticketTtlMs`.
+	pub fun ActivateRoom(self, roomId: I64) -> ActivatedRoom ! core.Error {
+		let nowNs = time.NowNanos()
+		let holdOpt = box Option[LocalHold].None
+		let errOpt = box Option[core.Error].None
+
+		self.mu.With((st) => {
+			PruneExpiredLocked(st, nowNs)
+			match st.holds.Get(roomId) {
+				.Some(h) => {
+					if h.activated {
+						*errOpt = .Some(core.Error.Invalid("room-already-active", "room already activated"))
+						return
+					}
+					*holdOpt = .Some(h)
+				}
+				.None => {
+					*errOpt = .Some(core.Error.Rejected("reservation-expired", "room reservation missing or expired"))
+				}
+			}
+		})
+
+		if let .Some(e) = *errOpt {
+			return .Err(e)
+		}
+		let hold = match *holdOpt {
+			.Some(h) => h
+			.None => return .Err(core.Error.Rejected("reservation-expired", "room reservation missing"))
+		}
+
+		try self.hostClient.activate(hold.host, roomId)
+
+		let tickets: Map[I64, String] = [:]
+		for pid in hold.players {
+			let seq = box 0
+			self.mu.With((st) => {
+				*seq = st.nextTokenSeq
+				st.nextTokenSeq += 1
+			})
+			let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + pid.ToString() + ":" + (*seq).ToString()
+			try self.coord.IssueTicket(TicketRecord{
+				token: token
+				kind: "scene"
+				playerId: pid
+				targetId: roomId
+				targetAddr: hold.host.advertiseAddr
+				meta: hold.hostId
+			}, self.cfg.ticketTtlMs)
+			tickets.Set(pid, token)
+		}
+
+		// Remove hold and release optimistic increment (host heartbeat now reflects activeRooms).
+		self.mu.With((st) => {
+			if let .Some(h) = st.holds.Get(roomId) {
+				_ = st.holds.Delete(roomId)
+				let cur = st.optimisticLoad.Get(h.hostId) ?? 0
+				if cur <= 1 {
+					_ = st.optimisticLoad.Delete(h.hostId)
+				} else {
+					st.optimisticLoad.Set(h.hostId, cur - 1)
+				}
+			}
+		})
+
+		.Ok(ActivatedRoom{
+			roomId: roomId
+			hostId: hold.hostId
+			advertiseAddr: hold.host.advertiseAddr
+			tickets: tickets
+		})
+	}
+
+	/// Releases an unactivated reservation both locally and on the target SceneHost.
+	pub fun ReleaseRoom(self, roomId: I64) -> Unit ! core.Error {
+		let holdOpt = self.removeHold(roomId)
+		if let .Some(h) = holdOpt {
+			try self.hostClient.release(h.host, roomId)
+		}
+		.Ok(.())
+	}
+
+	fun removeHold(self, roomId: I64) -> ?LocalHold {
+		let removed = box Option[LocalHold].None
+		self.mu.With((st) => {
+			if let .Some(h) = st.holds.Get(roomId) {
+				*removed = .Some(h)
+				_ = st.holds.Delete(roomId)
+				if !h.activated {
+					let cur = st.optimisticLoad.Get(h.hostId) ?? 0
+					if cur <= 1 {
+						_ = st.optimisticLoad.Delete(h.hostId)
+					} else {
+						st.optimisticLoad.Set(h.hostId, cur - 1)
+					}
+				}
+			}
+		})
+		*removed
+	}
+}

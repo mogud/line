@@ -1,0 +1,208 @@
+//! Business domain entities and structured JSON codecs for the Arena example.
+//!
+//! Defines three distinct entity kinds (`player`, `guild`, `match_record`) to
+//! exercise Line's generic multi-entity Unit of Work without any framework
+//! coupling or magic slice offsets.
+
+import line.core
+import std.json
+
+pub const KIND_PLAYER: String = "player"
+pub const KIND_GUILD: String = "guild"
+pub const KIND_MATCH: String = "match_record"
+
+pub const TICKET_PRICE: I64 = 50
+pub const TICKET_GUILD_TAX: I64 = 10
+pub const DEFAULT_MATCH_REWARD: I64 = 200
+
+pub struct Player {
+	pub id: I64
+	pub gold: I64
+	pub tickets: I64
+	pub wins: I64
+	pub guildId: I64
+}
+
+pub struct Guild {
+	pub id: I64
+	pub name: String
+	pub treasury: I64
+	pub matchesStarted: I64
+	pub bossKills: I64
+}
+
+pub struct MatchRecord {
+	pub id: I64
+	pub guildId: I64
+	pub players: List[I64]
+	pub status: String
+	pub rewardGold: I64
+}
+
+pub struct SettlementPayload {
+	pub matchId: I64
+	pub guildId: I64
+	pub players: List[I64]
+	pub rewardGold: I64
+	pub reason: String
+}
+
+// --- Strict JSON helpers ---
+
+pub fun ParseJsonObject(raw: String) -> json.JsonValue ! core.Error {
+	if raw.Len() == 0 {
+		return .Err(core.Error.Invalid("json-empty", "expected JSON object"))
+	}
+	let v = *json.JsonValue.Parse(raw)
+	match v {
+		.Obj(_) => .Ok(v)
+		_ => .Err(core.Error.Invalid("json-object", "expected JSON object"))
+	}
+}
+
+pub fun ReqInt(obj: json.JsonValue, key: String) -> I64 ! core.Error {
+	match *obj.Get(key) {
+		.Int(n) => .Ok(n)
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int field: " + key))
+	}
+}
+
+pub fun ReqStr(obj: json.JsonValue, key: String) -> String ! core.Error {
+	match *obj.Get(key) {
+		.Str(s) => .Ok(s)
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid string field: " + key))
+	}
+}
+
+pub fun ReqIntList(obj: json.JsonValue, key: String) -> List[I64] ! core.Error {
+	match *obj.Get(key) {
+		.Arr(items) => {
+			let out: List[I64] = []
+			for item in items {
+				match *item {
+					.Int(n) => out.Push(n)
+					_ => return .Err(core.Error.Invalid("json-field", "non-int element in array: " + key))
+				}
+			}
+			.Ok(out)
+		}
+		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int array: " + key))
+	}
+}
+
+pub fun IntListToJson(items: List[I64]) -> ^json.JsonValue {
+	let arr: List[^json.JsonValue] = []
+	for v in items {
+		arr.Push(box json.JsonValue.Int(v))
+	}
+	box json.JsonValue.Arr(arr)
+}
+
+pub fun CloneIntList(items: List[I64]) -> List[I64] {
+	let out: List[I64] = []
+	for v in items {
+		out.Push(v)
+	}
+	out
+}
+
+// --- EntityCodecs ---
+
+pub fun PlayerCodec() -> core.EntityCodec[Player] {
+	core.EntityCodec[Player]{
+		kind: KIND_PLAYER
+		encode: (p) => {
+		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(p.id) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(p.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(p.tickets) }, json.JsonEntry{ key: "wins"; val: box json.JsonValue.Int(p.wins) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(p.guildId) }])
+		.Ok(obj.Stringify())
+	}
+		decode: (raw) => {
+		let obj = try ParseJsonObject(raw)
+		.Ok(Player{
+			id: try ReqInt(obj, "id")
+			gold: try ReqInt(obj, "gold")
+			tickets: try ReqInt(obj, "tickets")
+			wins: try ReqInt(obj, "wins")
+			guildId: try ReqInt(obj, "guildId")
+		})
+	}
+		clone: (p) => Player{
+		id: p.id
+		gold: p.gold
+		tickets: p.tickets
+		wins: p.wins
+		guildId: p.guildId
+	}
+	}
+}
+
+pub fun GuildCodec() -> core.EntityCodec[Guild] {
+	core.EntityCodec[Guild]{
+		kind: KIND_GUILD
+		encode: (g) => {
+		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(g.id) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(g.name) }, json.JsonEntry{ key: "treasury"; val: box json.JsonValue.Int(g.treasury) }, json.JsonEntry{ key: "matchesStarted"; val: box json.JsonValue.Int(g.matchesStarted) }, json.JsonEntry{ key: "bossKills"; val: box json.JsonValue.Int(g.bossKills) }])
+		.Ok(obj.Stringify())
+	}
+		decode: (raw) => {
+		let obj = try ParseJsonObject(raw)
+		.Ok(Guild{
+			id: try ReqInt(obj, "id")
+			name: try ReqStr(obj, "name")
+			treasury: try ReqInt(obj, "treasury")
+			matchesStarted: try ReqInt(obj, "matchesStarted")
+			bossKills: try ReqInt(obj, "bossKills")
+		})
+	}
+		clone: (g) => Guild{
+		id: g.id
+		name: g.name
+		treasury: g.treasury
+		matchesStarted: g.matchesStarted
+		bossKills: g.bossKills
+	}
+	}
+}
+
+pub fun MatchRecordCodec() -> core.EntityCodec[MatchRecord] {
+	core.EntityCodec[MatchRecord]{
+		kind: KIND_MATCH
+		encode: (m) => {
+		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(m.id) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(m.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(m.players) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str(m.status) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(m.rewardGold) }])
+		.Ok(obj.Stringify())
+	}
+		decode: (raw) => {
+		let obj = try ParseJsonObject(raw)
+		.Ok(MatchRecord{
+			id: try ReqInt(obj, "id")
+			guildId: try ReqInt(obj, "guildId")
+			players: try ReqIntList(obj, "players")
+			status: try ReqStr(obj, "status")
+			rewardGold: try ReqInt(obj, "rewardGold")
+		})
+	}
+		clone: (m) => MatchRecord{
+		id: m.id
+		guildId: m.guildId
+		players: CloneIntList(m.players)
+		status: m.status
+		rewardGold: m.rewardGold
+	}
+	}
+}
+
+// --- Settlement Payload Codec ---
+
+pub fun EncodeSettlement(s: SettlementPayload) -> String {
+	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(s.matchId) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(s.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(s.players) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(s.rewardGold) }, json.JsonEntry{ key: "reason"; val: box json.JsonValue.Str(s.reason) }])
+	obj.Stringify()
+}
+
+pub fun DecodeSettlement(raw: String) -> SettlementPayload ! core.Error {
+	let obj = try ParseJsonObject(raw)
+	.Ok(SettlementPayload{
+		matchId: try ReqInt(obj, "matchId")
+		guildId: try ReqInt(obj, "guildId")
+		players: try ReqIntList(obj, "players")
+		rewardGold: try ReqInt(obj, "rewardGold")
+		reason: try ReqStr(obj, "reason")
+	})
+}

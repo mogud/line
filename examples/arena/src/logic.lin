@@ -1,0 +1,319 @@
+//! Out-of-game arena logic commands and serial player events.
+//!
+//! Pure business rules registered onto `core.LogicRegistry`. Zero storage,
+//! networking, or locking code lives here.
+
+import line.core
+import std.json
+
+pub const CMD_INIT_PLAYER: String = "init_player"
+pub const CMD_INIT_GUILD: String = "init_guild"
+pub const CMD_BUY_TICKET: String = "buy_ticket"
+pub const CMD_GIFT_TICKET: String = "gift_ticket"
+pub const CMD_START_MATCH: String = "start_match"
+pub const CMD_SETTLE_MATCH: String = "settle_match"
+
+pub const EVT_GRANT_REWARD: String = "grant_reward"
+
+// --- Request Payload Encoders (for clients / tests) ---
+
+pub fun EncodeInitPlayerReq(gold: I64, guildId: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(gold) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }]).Stringify()
+}
+
+pub fun EncodeInitGuildReq(guildId: I64, name: String) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(name) }]).Stringify()
+}
+
+pub fun EncodeBuyTicketReq(guildId: I64, count: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "count"; val: box json.JsonValue.Int(count) }]).Stringify()
+}
+
+pub fun EncodeGiftTicketReq(targetPlayerId: I64, count: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "targetPlayerId"; val: box json.JsonValue.Int(targetPlayerId) }, json.JsonEntry{ key: "count"; val: box json.JsonValue.Int(count) }]).Stringify()
+}
+
+pub fun EncodeStartMatchReq(matchId: I64, guildId: I64, players: List[I64], rewardGold: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(players) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(rewardGold) }]).Stringify()
+}
+
+pub fun EncodeGrantRewardEvent(matchId: I64, gold: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(gold) }]).Stringify()
+}
+
+/// Registers all Arena commands and serial player events onto a `core.LogicRegistry`.
+pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
+	let playerCodec = PlayerCodec()
+	let guildCodec = GuildCodec()
+	let matchCodec = MatchRecordCodec()
+
+	var reg = core.LogicRegistry.New()
+
+	// 1. init_player: seeds a new player account.
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_INIT_PLAYER
+		participants: (actorId, _payload) => .Ok([core.EntityKey.New(KIND_PLAYER, actorId)])
+		handle: (ctx, actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let gold = try ReqInt(obj, "gold")
+		let guildId = try ReqInt(obj, "guildId")
+		if gold < 0 || guildId <= 0 {
+			return .Err(core.Error.Invalid("init-player", "gold >= 0 and guildId > 0 required"))
+		}
+		if let .Some(_) = try ctx.Load(playerCodec, actorId) {
+			return .Err(core.Error.Rejected("player-exists", "player already initialized"))
+		}
+		let p = Player{
+			id: actorId
+			gold: gold
+			tickets: 0
+			wins: 0
+			guildId: guildId
+		}
+		try ctx.Save(playerCodec, actorId, p)
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(actorId) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(p.gold) }]).Stringify())
+	}
+	})
+
+	// 2. init_guild: seeds a guild entity.
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_INIT_GUILD
+		participants: (_actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let guildId = try ReqInt(obj, "guildId")
+		.Ok([core.EntityKey.New(KIND_GUILD, guildId)])
+	}
+		handle: (ctx, _actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let guildId = try ReqInt(obj, "guildId")
+		let name = try ReqStr(obj, "name")
+		if name.Len() == 0 {
+			return .Err(core.Error.Invalid("guild-name", "guild name required"))
+		}
+		if let .Some(_) = try ctx.Load(guildCodec, guildId) {
+			return .Err(core.Error.Rejected("guild-exists", "guild already initialized"))
+		}
+		let g = Guild{
+			id: guildId
+			name: name
+			treasury: 0
+			matchesStarted: 0
+			bossKills: 0
+		}
+		try ctx.Save(guildCodec, guildId, g)
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(name) }]).Stringify())
+	}
+	})
+
+	// 3. buy_ticket: Player + Guild atomic transaction.
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_BUY_TICKET
+		participants: (actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let guildId = try ReqInt(obj, "guildId")
+		.Ok([core.EntityKey.New(KIND_PLAYER, actorId), core.EntityKey.New(KIND_GUILD, guildId)])
+	}
+		handle: (ctx, actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let guildId = try ReqInt(obj, "guildId")
+		let count = try ReqInt(obj, "count")
+		if count <= 0 || count > 100 {
+			return .Err(core.Error.Invalid("ticket-count", "count must be in 1..100"))
+		}
+		var player = match try ctx.Load(playerCodec, actorId) {
+			.Some(p) => p
+			.None => return .Err(core.Error.Rejected("player-not-found", "player does not exist"))
+		}
+		var guild = match try ctx.Load(guildCodec, guildId) {
+			.Some(g) => g
+			.None => return .Err(core.Error.Rejected("guild-not-found", "guild does not exist"))
+		}
+		let totalCost = count * TICKET_PRICE
+		if player.gold < totalCost {
+			return .Err(core.Error.Rejected("insufficient-gold", "not enough gold to buy tickets"))
+		}
+		player.gold -= totalCost
+		player.tickets += count
+		guild.treasury += count * TICKET_GUILD_TAX
+		try ctx.Save(playerCodec, actorId, player)
+		try ctx.Save(guildCodec, guildId, guild)
+		try ctx.EmitOutbox("arena.ticket_bought", json.JsonValue.Obj([json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(actorId) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "count"; val: box json.JsonValue.Int(count) }]).Stringify())
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(player.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(player.tickets) }, json.JsonEntry{ key: "guildTreasury"; val: box json.JsonValue.Int(guild.treasury) }]).Stringify())
+	}
+	})
+
+	// 4. gift_ticket: Player(sender) + Player(receiver) atomic transaction.
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_GIFT_TICKET
+		participants: (actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let targetId = try ReqInt(obj, "targetPlayerId")
+		if targetId == actorId {
+			return .Err(core.Error.Invalid("self-gift", "cannot gift ticket to self"))
+		}
+		.Ok([core.EntityKey.New(KIND_PLAYER, actorId), core.EntityKey.New(KIND_PLAYER, targetId)])
+	}
+		handle: (ctx, actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let targetId = try ReqInt(obj, "targetPlayerId")
+		let count = try ReqInt(obj, "count")
+		if count <= 0 || count > 100 {
+			return .Err(core.Error.Invalid("ticket-count", "count must be in 1..100"))
+		}
+		var sender = match try ctx.Load(playerCodec, actorId) {
+			.Some(p) => p
+			.None => return .Err(core.Error.Rejected("player-not-found", "sender not found"))
+		}
+		var receiver = match try ctx.Load(playerCodec, targetId) {
+			.Some(p) => p
+			.None => return .Err(core.Error.Rejected("target-not-found", "receiver not found"))
+		}
+		if sender.tickets < count {
+			return .Err(core.Error.Rejected("insufficient-tickets", "sender lacks tickets"))
+		}
+		sender.tickets -= count
+		receiver.tickets += count
+		try ctx.Save(playerCodec, actorId, sender)
+		try ctx.Save(playerCodec, targetId, receiver)
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "senderTickets"; val: box json.JsonValue.Int(sender.tickets) }, json.JsonEntry{
+			key: "receiverTickets"
+			val: box json.JsonValue.Int(receiver.tickets)
+		}]).Stringify())
+	}
+	})
+
+	// 5. start_match: 3 distinct entity kinds (Player(s) + Guild + MatchRecord) in ONE atomic UoW!
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_START_MATCH
+		participants: (actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let matchId = try ReqInt(obj, "matchId")
+		let guildId = try ReqInt(obj, "guildId")
+		let players = try ReqIntList(obj, "players")
+		if players.Len() == 0 {
+			return .Err(core.Error.Invalid("empty-players", "at least one player required"))
+		}
+		var actorIncluded = false
+		let keys: List[core.EntityKey] = []
+		for pid in players {
+			if pid == actorId {
+				actorIncluded = true
+			}
+			keys.Push(core.EntityKey.New(KIND_PLAYER, pid))
+		}
+		if !actorIncluded {
+			return .Err(core.Error.Invalid("actor-not-in-match", "actor must be a match participant"))
+		}
+		keys.Push(core.EntityKey.New(KIND_GUILD, guildId))
+		keys.Push(core.EntityKey.New(KIND_MATCH, matchId))
+		.Ok(keys)
+	}
+		handle: (ctx, _actorId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let matchId = try ReqInt(obj, "matchId")
+		let guildId = try ReqInt(obj, "guildId")
+		let players = try ReqIntList(obj, "players")
+		let rewardGold = try ReqInt(obj, "rewardGold")
+		if rewardGold < 0 {
+			return .Err(core.Error.Invalid("reward-gold", "rewardGold must be non-negative"))
+		}
+		if let .Some(_) = try ctx.Load(matchCodec, matchId) {
+			return .Err(core.Error.Rejected("match-exists", "match already started"))
+		}
+		var guild = match try ctx.Load(guildCodec, guildId) {
+			.Some(g) => g
+			.None => return .Err(core.Error.Rejected("guild-not-found", "guild does not exist"))
+		}
+		let loadedPlayers: List[Player] = []
+		for pid in players {
+			let p = match try ctx.Load(playerCodec, pid) {
+				.Some(v) => v
+				.None => return .Err(core.Error.Rejected("player-not-found", "player missing: {pid}"))
+			}
+			if p.tickets < 1 {
+				return .Err(core.Error.Rejected("insufficient-tickets", "player lacks ticket: {pid}"))
+			}
+			loadedPlayers.Push(p)
+		}
+		for p0 in loadedPlayers {
+			var p = p0
+			p.tickets -= 1
+			try ctx.Save(playerCodec, p.id, p)
+		}
+		guild.matchesStarted += 1
+		try ctx.Save(guildCodec, guildId, guild)
+		let rec = MatchRecord{
+			id: matchId
+			guildId: guildId
+			players: CloneIntList(players)
+			status: "active"
+			rewardGold: rewardGold
+		}
+		try ctx.Save(matchCodec, matchId, rec)
+		try ctx.EmitOutbox("arena.match_started", json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }]).Stringify())
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str("active") }]).Stringify())
+	}
+	})
+
+	// 6. settle_match: updates MatchRecord + Guild and emits serial `grant_reward` events to each player.
+	try reg.RegisterCommand(core.CommandSpec{
+		name: CMD_SETTLE_MATCH
+		participants: (_actorId, payload) => {
+		let s = try DecodeSettlement(payload)
+		.Ok([core.EntityKey.New(KIND_MATCH, s.matchId), core.EntityKey.New(KIND_GUILD, s.guildId)])
+	}
+		handle: (ctx, _actorId, payload) => {
+		let s = try DecodeSettlement(payload)
+		var rec = match try ctx.Load(matchCodec, s.matchId) {
+			.Some(m) => m
+			.None => return .Err(core.Error.Rejected("match-not-found", "match record missing"))
+		}
+		if rec.status != "active" {
+			return .Err(core.Error.Rejected("already-settled", "match already settled"))
+		}
+		var guild = match try ctx.Load(guildCodec, s.guildId) {
+			.Some(g) => g
+			.None => return .Err(core.Error.Rejected("guild-not-found", "guild missing"))
+		}
+		let won = s.reason == "boss_defeated"
+		if won {
+			rec.status = "won"
+			guild.bossKills += 1
+			for pid in rec.players {
+				try ctx.EmitPlayerEvent(pid, EVT_GRANT_REWARD, EncodeGrantRewardEvent(rec.id, rec.rewardGold))
+			}
+		} else {
+			rec.status = s.reason
+		}
+		try ctx.Save(matchCodec, s.matchId, rec)
+		try ctx.Save(guildCodec, s.guildId, guild)
+		try ctx.EmitOutbox("arena.match_settled", payload)
+		.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(s.matchId) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str(rec.status) }]).Stringify())
+	}
+	})
+
+	// 7. grant_reward: serial player event delivered to each winning player's mailbox.
+	try reg.RegisterEvent(core.EventSpec{
+		name: EVT_GRANT_REWARD
+		participants: (targetPlayerId, _payload) => .Ok([core.EntityKey.New(KIND_PLAYER, targetPlayerId)])
+		handle: (ctx, targetPlayerId, payload) => {
+		let obj = try ParseJsonObject(payload)
+		let matchId = try ReqInt(obj, "matchId")
+		let gold = try ReqInt(obj, "gold")
+		if gold < 0 {
+			return .Err(core.Error.Invalid("reward-gold", "negative reward gold"))
+		}
+		var player = match try ctx.Load(playerCodec, targetPlayerId) {
+			.Some(p) => p
+			.None => return .Err(core.Error.Rejected("player-not-found", "player missing for reward"))
+		}
+		player.gold += gold
+		player.wins += 1
+		try ctx.Save(playerCodec, targetPlayerId, player)
+		try ctx.EmitOutbox("arena.reward_granted", json.JsonValue.Obj([json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(targetPlayerId) }, json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(gold) }]).Stringify())
+		.Ok(.())
+	}
+	})
+
+	.Ok(reg)
+}

@@ -1,0 +1,11 @@
+[package]
+name = "line"
+version = "0.1.0"
+entry = "src"
+description = "Dual-channel game server framework in Lin: serialized out-of-game logic with multi-entity transactions and low-latency stateful in-game scene rooms."
+description_zh = "基于 Lin 的双通道游戏服务端框架：局外玩家串行逻辑与多实体事务 + 局内低延迟有状态场景房间。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/redis" = "^0.1.0"
+"lin-community/mongo" = "^0.1.0"

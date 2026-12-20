@@ -1,0 +1,692 @@
+//! Redis / Valkey `runtime.Coordinator` adapter built on `lin-community/redis`.
+//!
+//! Uses:
+//! - Bounded concurrency-safe connection pool over `redis.Client`.
+//! - Atomic `SET PX NX` + token-checked Lua `EVAL` for shard lease acquire/renew/release.
+//! - Token-checked Lua `EVAL` for session-safe `DetachRoute`.
+//! - Atomic `GETDEL` for single-use tickets.
+//! - Set + per-host `PX` keys (`SADD` / `SMEMBERS` + `MGET` + lazy `SREM`) for the
+//!   SceneHost capacity directory (portable across Redis 6.2+ and Valkey).
+
+import line.core
+import line.runtime
+import redis
+import std.strings
+import std.time
+
+const LEASE_RENEW_LUA: String = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('PEXPIRE', KEYS[1], ARGV[2]) else return 0 end"
+const LEASE_RELEASE_LUA: String = "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
+const ROUTE_DETACH_LUA: String = "local v = redis.call('GET', KEYS[1]); if v and string.sub(v, 1, #ARGV[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
+
+/// Cloud-native configuration for `RedisCoordinator`.
+///
+/// Defaults use service DNS name `"redis"` (never hardcoded `127.0.0.1`).
+pub struct Config {
+	pub host: String
+	pub port: I64
+	pub username: String
+	pub password: String
+	pub db: I64
+	pub protocol: I64
+	pub readTimeoutMs: I64
+	pub writeTimeoutMs: I64
+	pub maxOpen: I64
+	pub waitTimeoutMs: I64
+	pub keyPrefix: String
+}
+
+def Config {
+	pub fun Default() -> Config {
+		Config{
+			host: "redis"
+			port: 6379
+			username: ""
+			password: ""
+			db: 0
+			protocol: 2
+			readTimeoutMs: 3000
+			writeTimeoutMs: 3000
+			maxOpen: 16
+			waitTimeoutMs: 2000
+			keyPrefix: "line"
+		}
+	}
+
+	pub fun FromEnv() -> Config ! core.Error {
+		let d = Config.Default()
+		let cfg = Config{
+			host: runtime.EnvString("LINE_REDIS_HOST", d.host)
+			port: try runtime.EnvI64("LINE_REDIS_PORT", d.port)
+			username: runtime.EnvString("LINE_REDIS_USER", d.username)
+			password: runtime.EnvString("LINE_REDIS_PASSWORD", d.password)
+			db: try runtime.EnvI64("LINE_REDIS_DB", d.db)
+			protocol: try runtime.EnvI64("LINE_REDIS_PROTOCOL", d.protocol)
+			readTimeoutMs: try runtime.EnvI64("LINE_REDIS_READ_TIMEOUT_MS", d.readTimeoutMs)
+			writeTimeoutMs: try runtime.EnvI64("LINE_REDIS_WRITE_TIMEOUT_MS", d.writeTimeoutMs)
+			maxOpen: try runtime.EnvI64("LINE_REDIS_MAX_OPEN", d.maxOpen)
+			waitTimeoutMs: try runtime.EnvI64("LINE_REDIS_WAIT_TIMEOUT_MS", d.waitTimeoutMs)
+			keyPrefix: runtime.EnvString("LINE_REDIS_PREFIX", d.keyPrefix)
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		if self.host.Len() == 0 {
+			return .Err(core.Error.Invalid("redis-config", "host must not be empty"))
+		}
+		if self.port < 1 || self.port > 65535 {
+			return .Err(core.Error.Invalid("redis-config", "port out of range 1..65535"))
+		}
+		if self.db < 0 {
+			return .Err(core.Error.Invalid("redis-config", "db must be >= 0"))
+		}
+		if self.protocol != 2 && self.protocol != 3 {
+			return .Err(core.Error.Invalid("redis-config", "protocol must be 2 or 3"))
+		}
+		if self.maxOpen < 1 || self.maxOpen > 1024 {
+			return .Err(core.Error.Invalid("redis-config", "maxOpen must be in 1..1024"))
+		}
+		if self.waitTimeoutMs < 0 || self.readTimeoutMs < 0 || self.writeTimeoutMs < 0 {
+			return .Err(core.Error.Invalid("redis-config", "timeouts must be >= 0"))
+		}
+		if self.keyPrefix.Len() == 0 {
+			return .Err(core.Error.Invalid("redis-config", "keyPrefix must not be empty"))
+		}
+		.Ok(.())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Bounded concurrency-safe connection pool over `redis.Client`
+// ---------------------------------------------------------------------------
+
+struct PoolInner {
+	idle: List[^redis.Client]
+	closed: Bool
+}
+
+struct ConnPoolState {
+	clientOpts: redis.Options
+	waitTimeoutMs: I64
+	permits: Channel[I64]
+	mu: Mutex[PoolInner]
+}
+
+struct ConnPool {
+	state: ^ConnPoolState
+}
+
+fun TriggerTimer(ch: Channel[I64], ms: I64) {
+	time.SleepMillis(ms)
+	_ = ch.TrySend(1)
+}
+
+fun IsConnPoisoned(err: redis.RedisError) -> Bool {
+	match err.kind {
+		.Io | .Incomplete | .Protocol | .Closed => true
+		_ => false
+	}
+}
+
+fun MapRedisError(err: redis.RedisError) -> core.Error {
+	match err.kind {
+		.InvalidArgument => core.Error.Invalid("redis-invalid", err.ToString())
+		.Io | .Incomplete => core.Error.Retryable("redis-io", err.ToString())
+		.Closed | .Protocol | .Server | .TypeMismatch => core.Error.Internal("redis-error", err.ToString())
+	}
+}
+
+def ConnPool {
+	fun Open(cfg: Config) -> ConnPool ! core.Error {
+		let clientOpts = redis.Options{
+			host: cfg.host
+			port: cfg.port
+			username: cfg.username
+			password: cfg.password
+			db: cfg.db
+			protocol: cfg.protocol
+			readTimeoutMs: cfg.readTimeoutMs
+			writeTimeoutMs: cfg.writeTimeoutMs
+		}
+		var initial = match redis.Client.ConnectWithOptions(clientOpts) {
+			.Ok(c) => c
+			.Err(e) => return .Err(MapRedisError(e))
+		}
+		if let .Err(e) = initial.Ping() {
+			initial.Close()
+			return .Err(MapRedisError(e))
+		}
+		let permits = Channel[I64].New(cfg.maxOpen)
+		var i = 0
+		for i < cfg.maxOpen {
+			_ = permits.TrySend(1)
+			i += 1
+		}
+		let idle: List[^redis.Client] = [box initial]
+		let inner = PoolInner{ idle: idle; closed: false }
+		.Ok(ConnPool{
+			state: box ConnPoolState{
+			clientOpts: clientOpts
+			waitTimeoutMs: cfg.waitTimeoutMs
+			permits: permits
+			mu: Mutex[PoolInner].New(inner)
+		}
+		})
+	}
+
+	fun AcquirePermit(self) -> Unit ! core.Error {
+		let closed = box false
+		self.state.mu.With((s) => {
+			*closed = s.closed
+		})
+		if *closed {
+			return .Err(core.Error.Internal("redis-closed", "redis pool is closed"))
+		}
+		if let .Ok(_) = self.state.permits.TryRecv() {
+			return .Ok(.())
+		}
+		let timer = Channel[I64].New(1)
+		_ = spawn TriggerTimer(timer, self.state.waitTimeoutMs)
+		let permits = self.state.permits
+		let got = box false
+		select {
+			let item = <-permits {
+				if let .Some(_) = item {
+					*got = true
+				}
+			}
+			<-timer {
+				*got = false
+			}
+		}
+		if *got { return .Ok(.()) }
+		.Err(core.Error.Busy("redis-busy", "redis connection pool exhausted"))
+	}
+
+	fun Checkout(self) -> ^redis.Client ! core.Error {
+		let closed = box false
+		let existing = box Option[^redis.Client].None
+		self.state.mu.With((s) => {
+			if s.closed {
+				*closed = true
+				return
+			}
+			for s.idle.Len() > 0 {
+				let c = s.idle.Pop()
+				if !c.IsClosed() {
+					*existing = .Some(c)
+					return
+				}
+			}
+		})
+		if *closed {
+			return .Err(core.Error.Internal("redis-closed", "redis pool is closed"))
+		}
+		if let .Some(c) = *existing {
+			return .Ok(c)
+		}
+		match redis.Client.ConnectWithOptions(self.state.clientOpts) {
+			.Ok(c) => .Ok(box c)
+			.Err(e) => .Err(MapRedisError(e))
+		}
+	}
+
+	fun Release(self, conn: ^redis.Client, healthy: Bool) {
+		let discarded = box false
+		self.state.mu.With((s) => {
+			if !s.closed && healthy && !conn.IsClosed() {
+				s.idle.Push(conn)
+			} else {
+				*discarded = true
+			}
+		})
+		if *discarded {
+			conn.Close()
+		}
+		_ = self.state.permits.TrySend(1)
+	}
+
+	fun WithClient[T](self, f: (^redis.Client) -> T ! redis.RedisError) -> T ! core.Error {
+		try self.AcquirePermit()
+		let conn = match self.Checkout() {
+			.Ok(c) => c
+			.Err(e) => {
+				_ = self.state.permits.TrySend(1)
+				return .Err(e)
+			}
+		}
+		let healthy = box true
+		defer {
+			self.Release(conn, *healthy)
+		}
+		match f(conn) {
+			.Ok(v) => .Ok(v)
+			.Err(e) => {
+				if IsConnPoisoned(e) {
+					*healthy = false
+				}
+				.Err(MapRedisError(e))
+			}
+		}
+	}
+
+	fun Close(self) {
+		let toClose: List[^redis.Client] = []
+		self.state.mu.With((s) => {
+			if s.closed { return }
+			s.closed = true
+			for s.idle.Len() > 0 {
+				toClose.Push(s.idle.Pop())
+			}
+		})
+		for c in toClose {
+			c.Close()
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Length-prefixed structured codecs (binary-safe, zero delimiter ambiguity)
+// ---------------------------------------------------------------------------
+
+fun AppendLPField(sb: StringBuilder, s: String) {
+	sb.AppendI64(s.Len())
+	sb.AppendByte(b':')
+	sb.Append(s)
+	sb.AppendByte(b';')
+}
+
+struct Cursor {
+	raw: String
+	pos: I64
+}
+
+def Cursor {
+	fun ReadLPField(var self) -> String ! core.Error {
+		var colon = -1
+		var i = self.pos
+		for i < self.raw.Len() {
+			if self.raw.ByteAt(i) == b':' {
+				colon = i
+				break
+			}
+			i += 1
+		}
+		if colon <= self.pos {
+			return .Err(core.Error.Internal("redis-decode", "malformed length-prefixed field"))
+		}
+		let lenStr = self.raw.Slice(self.pos, colon)
+		let fieldLen = match I64.Parse(lenStr) {
+			.Some(n) => n
+			.None => return .Err(core.Error.Internal("redis-decode", "invalid field length"))
+		}
+		let start = colon + 1
+		let end = start + fieldLen
+		if fieldLen < 0 || end >= self.raw.Len() || self.raw.ByteAt(end) != b';' {
+			return .Err(core.Error.Internal("redis-decode", "truncated length-prefixed field"))
+		}
+		self.pos = end + 1
+		.Ok(self.raw.Slice(start, end))
+	}
+
+	fun ReadI64Field(var self) -> I64 ! core.Error {
+		let s = try self.ReadLPField()
+		match I64.Parse(s) {
+			.Some(n) => .Ok(n)
+			.None => .Err(core.Error.Internal("redis-decode", "invalid integer field"))
+		}
+	}
+
+	fun ReadBoolField(var self) -> Bool ! core.Error {
+		let s = try self.ReadLPField()
+		if s == "1" { return .Ok(true) }
+		if s == "0" { return .Ok(false) }
+		.Err(core.Error.Internal("redis-decode", "invalid bool field"))
+	}
+}
+
+/// Encodes `PlayerRoute` with a leading `<sessionId>|` prefix so `ROUTE_DETACH_LUA`
+/// can atomically verify session ownership before deleting.
+pub fun EncodeRoute(route: runtime.PlayerRoute) -> String {
+	let sb = StringBuilder.New()
+	sb.AppendI64(route.sessionId)
+	sb.AppendByte(b'|')
+	AppendLPField(sb, route.playerId.ToString())
+	AppendLPField(sb, route.shardId.ToString())
+	AppendLPField(sb, route.gatewayAddr)
+	sb.Build()
+}
+
+pub fun DecodeRoute(raw: String) -> runtime.PlayerRoute ! core.Error {
+	var bar = -1
+	var i = 0
+	for i < raw.Len() {
+		if raw.ByteAt(i) == b'|' {
+			bar = i
+			break
+		}
+		i += 1
+	}
+	if bar <= 0 {
+		return .Err(core.Error.Internal("redis-decode", "malformed route prefix"))
+	}
+	let sessionId = match I64.Parse(raw.Slice(0, bar)) {
+		.Some(n) => n
+		.None => return .Err(core.Error.Internal("redis-decode", "invalid route sessionId"))
+	}
+	var cur = Cursor{ raw: raw; pos: bar + 1 }
+	let playerId = try cur.ReadI64Field()
+	let shardId = try cur.ReadI64Field()
+	let gatewayAddr = try cur.ReadLPField()
+	.Ok(runtime.PlayerRoute{
+		playerId: playerId
+		shardId: shardId
+		sessionId: sessionId
+		gatewayAddr: gatewayAddr
+	})
+}
+
+pub fun EncodeTicket(ticket: runtime.TicketRecord) -> String {
+	let sb = StringBuilder.New()
+	AppendLPField(sb, ticket.token)
+	AppendLPField(sb, ticket.kind)
+	AppendLPField(sb, ticket.playerId.ToString())
+	AppendLPField(sb, ticket.targetId.ToString())
+	AppendLPField(sb, ticket.targetAddr)
+	AppendLPField(sb, ticket.meta)
+	sb.Build()
+}
+
+pub fun DecodeTicket(raw: String) -> runtime.TicketRecord ! core.Error {
+	var cur = Cursor{ raw: raw; pos: 0 }
+	let token = try cur.ReadLPField()
+	let kind = try cur.ReadLPField()
+	let playerId = try cur.ReadI64Field()
+	let targetId = try cur.ReadI64Field()
+	let targetAddr = try cur.ReadLPField()
+	let meta = try cur.ReadLPField()
+	.Ok(runtime.TicketRecord{
+		token: token
+		kind: kind
+		playerId: playerId
+		targetId: targetId
+		targetAddr: targetAddr
+		meta: meta
+	})
+}
+
+pub fun EncodeHost(host: runtime.SceneHostInfo) -> String {
+	let sb = StringBuilder.New()
+	AppendLPField(sb, host.hostId)
+	AppendLPField(sb, host.advertiseAddr)
+	AppendLPField(sb, host.controlAddr)
+	AppendLPField(sb, host.activeRooms.ToString())
+	AppendLPField(sb, host.maxRooms.ToString())
+	AppendLPField(sb, if host.draining { "1" } else { "0" })
+	sb.Build()
+}
+
+pub fun DecodeHost(raw: String) -> runtime.SceneHostInfo ! core.Error {
+	var cur = Cursor{ raw: raw; pos: 0 }
+	let hostId = try cur.ReadLPField()
+	let advertiseAddr = try cur.ReadLPField()
+	let controlAddr = try cur.ReadLPField()
+	let activeRooms = try cur.ReadI64Field()
+	let maxRooms = try cur.ReadI64Field()
+	let draining = try cur.ReadBoolField()
+	.Ok(runtime.SceneHostInfo{
+		hostId: hostId
+		advertiseAddr: advertiseAddr
+		controlAddr: controlAddr
+		activeRooms: activeRooms
+		maxRooms: maxRooms
+		draining: draining
+	})
+}
+
+// ---------------------------------------------------------------------------
+// RedisCoordinator
+// ---------------------------------------------------------------------------
+
+/// Redis-backed `runtime.Coordinator` using a bounded `ConnPool`.
+pub struct RedisCoordinator {
+	pool: ConnPool
+	prefix: String
+}
+
+fun RunEval(c: ^redis.Client, script: String, keys: List[String], args: List[String]) -> ^redis.Value ! redis.RedisError {
+	let cmd = redis.Command.New("EVAL").Arg(script).ArgI64(keys.Len()).Args(keys).Args(args)
+	c.Exec(cmd)
+}
+
+def RedisCoordinator {
+	/// Connects and validates a pooled Redis coordinator.
+	pub fun Open(cfg: Config) -> RedisCoordinator ! core.Error {
+		try cfg.Validate()
+		let pool = try ConnPool.Open(cfg)
+		.Ok(RedisCoordinator{ pool: pool; prefix: cfg.keyPrefix })
+	}
+
+	fun LeaseKey(self, shardId: I64) -> String {
+		self.prefix + ":lease:" + shardId.ToString()
+	}
+
+	fun RouteKey(self, playerId: I64) -> String {
+		self.prefix + ":route:" + playerId.ToString()
+	}
+
+	fun TicketKey(self, token: String) -> String {
+		self.prefix + ":ticket:" + token
+	}
+
+	fun HostsSetKey(self) -> String {
+		self.prefix + ":hosts"
+	}
+
+	fun HostKey(self, hostId: String) -> String {
+		self.prefix + ":host:" + hostId
+	}
+
+	pub fun AcquireLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		let key = self.LeaseKey(shardId)
+		let setOpts = redis.SetOptions{
+			ex: .None
+			px: .Some(ttlMs)
+			nx: true
+			xx: false
+			keepTtl: false
+		}
+		self.pool.WithClient[Bool]((c) => {
+			if try c.SetWithOptions(key, ownerId, setOpts) { return .Ok(true) }
+			// Already held: atomically renew if owned by the same ownerId.
+			let reply = try RunEval(c, LEASE_RENEW_LUA, [key], [ownerId, ttlMs.ToString()])
+			match reply.AsInt() {
+				.Some(n) => .Ok(n == 1)
+				.None => .Err(redis.RedisError.TypeMismatch("lease renew returned non-integer"))
+			}
+		})
+	}
+
+	pub fun RenewLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		let key = self.LeaseKey(shardId)
+		self.pool.WithClient[Bool]((c) => {
+			let reply = try RunEval(c, LEASE_RENEW_LUA, [key], [ownerId, ttlMs.ToString()])
+			match reply.AsInt() {
+				.Some(n) => .Ok(n == 1)
+				.None => .Err(redis.RedisError.TypeMismatch("lease renew returned non-integer"))
+			}
+		})
+	}
+
+	pub fun ReleaseLease(self, shardId: I64, ownerId: String) -> Unit ! core.Error {
+		let key = self.LeaseKey(shardId)
+		_ = try self.pool.WithClient[I64]((c) => {
+			let reply = try RunEval(c, LEASE_RELEASE_LUA, [key], [ownerId])
+			match reply.AsInt() {
+				.Some(n) => .Ok(n)
+				.None => .Err(redis.RedisError.TypeMismatch("lease release returned non-integer"))
+			}
+		})
+		.Ok(.())
+	}
+
+	pub fun BindRoute(self, playerId: I64, route: runtime.PlayerRoute, ttlMs: I64) -> Unit ! core.Error {
+		let key = self.RouteKey(playerId)
+		let payload = EncodeRoute(route)
+		let setOpts = redis.SetOptions.WithPx(ttlMs)
+		_ = try self.pool.WithClient[Bool]((c) => c.SetWithOptions(key, payload, setOpts))
+		.Ok(.())
+	}
+
+	pub fun LookupRoute(self, playerId: I64) -> ?runtime.PlayerRoute ! core.Error {
+		let key = self.RouteKey(playerId)
+		let raw = try self.pool.WithClient[?String]((c) => c.Get(key))
+		match raw {
+			.Some(s) => .Ok(.Some(try DecodeRoute(s)))
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun DetachRoute(self, playerId: I64, sessionId: I64) -> Unit ! core.Error {
+		let key = self.RouteKey(playerId)
+		let prefix = sessionId.ToString() + "|"
+		_ = try self.pool.WithClient[I64]((c) => {
+			let reply = try RunEval(c, ROUTE_DETACH_LUA, [key], [prefix])
+			match reply.AsInt() {
+				.Some(n) => .Ok(n)
+				.None => .Err(redis.RedisError.TypeMismatch("route detach returned non-integer"))
+			}
+		})
+		.Ok(.())
+	}
+
+	pub fun IssueTicket(self, ticket: runtime.TicketRecord, ttlMs: I64) -> Unit ! core.Error {
+		let key = self.TicketKey(ticket.token)
+		let payload = EncodeTicket(ticket)
+		let setOpts = redis.SetOptions.WithPx(ttlMs)
+		_ = try self.pool.WithClient[Bool]((c) => c.SetWithOptions(key, payload, setOpts))
+		.Ok(.())
+	}
+
+	pub fun RedeemTicket(self, token: String) -> ?runtime.TicketRecord ! core.Error {
+		let key = self.TicketKey(token)
+		let raw = try self.pool.WithClient[?String]((c) => {
+			let val = try c.Do(["GETDEL", key])
+			if val.IsNull() { return .Ok(.None) }
+			match val.AsString() {
+				.Some(s) => .Ok(.Some(s))
+				.None => .Err(redis.RedisError.TypeMismatch("GETDEL expected string or null"))
+			}
+		})
+		match raw {
+			.Some(s) => .Ok(.Some(try DecodeTicket(s)))
+			.None => .Ok(.None)
+		}
+	}
+
+	pub fun RegisterHost(self, host: runtime.SceneHostInfo, ttlMs: I64) -> Unit ! core.Error {
+		let hostKey = self.HostKey(host.hostId)
+		let setKey = self.HostsSetKey()
+		let payload = EncodeHost(host)
+		let cmds = [redis.Command.New("SET").Arg(hostKey).Arg(payload).Arg("PX").ArgI64(ttlMs), redis.Command.New("SADD").Arg(setKey).Arg(host.hostId)]
+		let replies = try self.pool.WithClient[List[^redis.Value]]((c) => c.Pipeline(cmds))
+		for r in replies {
+			if let .Some(err) = r.IntoError() {
+				return .Err(MapRedisError(err))
+			}
+		}
+		.Ok(.())
+	}
+
+	pub fun ListHosts(self) -> List[runtime.SceneHostInfo] ! core.Error {
+		let setKey = self.HostsSetKey()
+		let rawHosts = try self.pool.WithClient[List[String]]((c) => {
+			let val = try c.Do(["SMEMBERS", setKey])
+			let items = match val.AsArray() {
+				.Some(arr) => arr
+				.None => return .Err(redis.RedisError.TypeMismatch("SMEMBERS expected array"))
+			}
+			let ids: List[String] = []
+			for item in items {
+				match item.AsString() {
+					.Some(s) => ids.Push(s)
+					.None => return .Err(redis.RedisError.TypeMismatch("SMEMBERS element not string"))
+				}
+			}
+			if ids.Len() == 0 { return .Ok([]) }
+
+			let keys: List[String] = []
+			for id in ids {
+				keys.Push(self.HostKey(id))
+			}
+			let mgetVal = try c.Exec(redis.Command.New("MGET").Args(keys))
+			let mgetItems = match mgetVal.AsArray() {
+				.Some(arr) => arr
+				.None => return .Err(redis.RedisError.TypeMismatch("MGET expected array"))
+			}
+			let live: List[String] = []
+			let stale: List[String] = []
+			var i = 0
+			for i < ids.Len() && i < mgetItems.Len() {
+				if mgetItems[i].IsNull() {
+					stale.Push(ids[i])
+				} else {
+					match mgetItems[i].AsString() {
+						.Some(s) => live.Push(s)
+						.None => return .Err(redis.RedisError.TypeMismatch("MGET element not string/null"))
+					}
+				}
+				i += 1
+			}
+			// Best-effort lazy cleanup of expired host IDs on the same connection.
+			if stale.Len() > 0 {
+				let srem = redis.Command.New("SREM").Arg(setKey).Args(stale)
+				_ = c.Exec(srem)
+			}
+			.Ok(live)
+		})
+
+		let hosts: List[runtime.SceneHostInfo] = []
+		for raw in rawHosts {
+			hosts.Push(try DecodeHost(raw))
+		}
+		.Ok(hosts)
+	}
+
+	pub fun RemoveHost(self, hostId: String) -> Unit ! core.Error {
+		let hostKey = self.HostKey(hostId)
+		let setKey = self.HostsSetKey()
+		let cmds = [redis.Command.New("DEL").Arg(hostKey), redis.Command.New("SREM").Arg(setKey).Arg(hostId)]
+		let replies = try self.pool.WithClient[List[^redis.Value]]((c) => c.Pipeline(cmds))
+		for r in replies {
+			if let .Some(err) = r.IntoError() {
+				return .Err(MapRedisError(err))
+			}
+		}
+		.Ok(.())
+	}
+
+	pub fun Close(self) {
+		self.pool.Close()
+	}
+
+	/// Wraps this adapter as a `runtime.Coordinator`.
+	pub fun Coordinator(self) -> runtime.Coordinator {
+		let rc = self
+		runtime.Coordinator{
+			acquireLease: (shardId, ownerId, ttlMs) => rc.AcquireLease(shardId, ownerId, ttlMs)
+			renewLease: (shardId, ownerId, ttlMs) => rc.RenewLease(shardId, ownerId, ttlMs)
+			releaseLease: (shardId, ownerId) => rc.ReleaseLease(shardId, ownerId)
+			bindRoute: (playerId, route, ttlMs) => rc.BindRoute(playerId, route, ttlMs)
+			lookupRoute: (playerId) => rc.LookupRoute(playerId)
+			detachRoute: (playerId, sessionId) => rc.DetachRoute(playerId, sessionId)
+			issueTicket: (ticket, ttlMs) => rc.IssueTicket(ticket, ttlMs)
+			redeemTicket: (token) => rc.RedeemTicket(token)
+			registerHost: (host, ttlMs) => rc.RegisterHost(host, ttlMs)
+			listHosts: () => rc.ListHosts()
+			removeHost: (hostId) => rc.RemoveHost(hostId)
+			close: () => rc.Close()
+		}
+	}
+}

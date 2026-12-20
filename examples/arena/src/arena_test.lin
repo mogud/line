@@ -1,0 +1,545 @@
+//! End-to-end dual-channel integration tests for the Arena example.
+//!
+//! Acts as a pure external user of `line.core`, `line.transport`, `line.runtime`,
+//! and `line.adapters.memory` without touching any framework internals.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import line.adapters.memory
+import line.core
+import line.runtime
+import line.transport
+import std.json
+import std.testing
+import std.time
+
+fun SendLogicLogin(conn: transport.Conn, playerId: I64) -> core.Frame ! core.Error {
+	try conn.WriteFrame(core.Frame{ kind: "login"; id: playerId; body: "" })
+	conn.ReadFrame()
+}
+
+fun SendLogicCmd(conn: transport.Conn, reqId: I64, cmd: String, payload: String) -> core.Frame ! core.Error {
+	try conn.WriteFrame(core.Frame{ kind: "cmd"; id: reqId; body: cmd + "\n" + payload })
+	conn.ReadFrame()
+}
+
+fun EncodeRoomMeta(guildId: I64, bossHp: I64, rewardGold: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(bossHp) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(rewardGold) }]).Stringify()
+}
+
+fun LoadPlayerFromStore(ms: memory.MemoryStore, playerId: I64) -> ?Player {
+	let codec = PlayerCodec()
+	match ms.InspectEntity(core.EntityKey.New(KIND_PLAYER, playerId)) {
+		.Some(snap) => {
+			match codec.decode(snap.data) {
+				.Ok(p) => .Some(p)
+				.Err(_) => .None
+			}
+		}
+		.None => .None
+	}
+}
+
+fun LoadGuildFromStore(ms: memory.MemoryStore, guildId: I64) -> ?Guild {
+	let codec = GuildCodec()
+	match ms.InspectEntity(core.EntityKey.New(KIND_GUILD, guildId)) {
+		.Some(snap) => {
+			match codec.decode(snap.data) {
+				.Ok(g) => .Some(g)
+				.Err(_) => .None
+			}
+		}
+		.None => .None
+	}
+}
+
+fun LoadMatchFromStore(ms: memory.MemoryStore, matchId: I64) -> ?MatchRecord {
+	let codec = MatchRecordCodec()
+	match ms.InspectEntity(core.EntityKey.New(KIND_MATCH, matchId)) {
+		.Some(snap) => {
+			match codec.decode(snap.data) {
+				.Ok(m) => .Some(m)
+				.Err(_) => .None
+			}
+		}
+		.None => .None
+	}
+}
+
+@Test
+fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
+	// Verify all 3 entity codecs round-trip cleanly and deep-clone without aliasing.
+	let pc = PlayerCodec()
+	let p0 = Player{
+		id: 1
+		gold: 500
+		tickets: 2
+		wins: 3
+		guildId: 10
+	}
+	let pWire = match pc.encode(p0) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("encode player: " + e.ToString())
+			return
+		}
+	}
+	let p1 = match pc.decode(pWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("decode player: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(p1.id == 1 && p1.gold == 500 && p1.tickets == 2 && p1.wins == 3 && p1.guildId == 10, "player round-trip mismatch")
+
+	let gc = GuildCodec()
+	let g0 = Guild{
+		id: 10
+		name: "IronVanguard"
+		treasury: 40
+		matchesStarted: 2
+		bossKills: 1
+	}
+	let gWire = match gc.encode(g0) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("encode guild: " + e.ToString())
+			return
+		}
+	}
+	let g1 = match gc.decode(gWire) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("decode guild: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(g1.id == 10 && g1.name == "IronVanguard" && g1.treasury == 40 && g1.bossKills == 1, "guild round-trip mismatch")
+
+	let mc = MatchRecordCodec()
+	let m0 = MatchRecord{
+		id: 501
+		guildId: 10
+		players: [101, 102]
+		status: "active"
+		rewardGold: 200
+	}
+	let mClone = mc.clone(m0)
+	mClone.players.Push(999)
+	t.Assert(m0.players.Len() == 2, "MatchRecord clone must deep-copy players list")
+
+	// Verify boss room bind, seq validation, attack, and sealing.
+	var room = match NewArenaRoom(501, 10, [101, 102], 60, 200, 20, 5000) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("NewArenaRoom: " + e.ToString())
+			return
+		}
+	}
+	let b1 = match room.Bind(101) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Bind 101: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(b1.epoch == 1 && b1.snapshot.Contains("\"bossHp\":60"), "initial room snapshot mismatch")
+
+	match room.Input(101, b1.epoch, 0, EncodeAttackInput(10)) {
+		.Ok(_) => t.Fail("seq=0 must fail")
+		.Err(e) => t.Assert(e.kind == .Invalid, "expected Invalid for seq=0")
+	}
+	_ = match room.Input(101, b1.epoch, 1, EncodeAttackInput(60)) {
+		.Ok(.Some(ack)) => {
+			t.Assert(ack.Contains("\"bossHp\":0"), "bossHp should reach 0")
+		}
+		_ => t.Fail("expected attack ack")
+	}
+	match room.Step(20) {
+		.Some(out) => {
+			t.Assert(room.IsSealed() && out.reason == "boss_defeated", "room should seal on boss defeat")
+			match DecodeSettlement(out.settlementPayload) {
+				.Ok(s) => t.Assert(s.matchId == 501 && s.guildId == 10 && s.rewardGold == 200 && s.players.Len() == 2, "settlement payload mismatch")
+				.Err(e) => t.Fail("DecodeSettlement: " + e.ToString())
+			}
+		}
+		.None => t.Fail("expected RoomOutcome after boss death")
+	}
+}
+
+@Test
+fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
+	let memStore = memory.MemoryStore.New()
+	let memCoord = memory.MemoryCoordinator.New()
+	let store = memStore.Store()
+	let coord = memCoord.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	let reg = match BuildArenaRegistry() {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("BuildArenaRegistry: " + e.ToString())
+			return
+		}
+	}
+
+	// 1. Start Logic Scheduler + LogicGateway.
+	var scfg = runtime.SchedulerConfig.Default()
+	scfg.shardId = 1
+	scfg.nodeId = "arena-sched-1"
+	scfg.leaseTtlMs = 4000
+	scfg.leaseRenewMs = 500
+	scfg.drainTimeoutMs = 2000
+
+	let worker = runtime.LogicWorker.New(reg, store)
+	let sched = match runtime.Scheduler.New(scfg, coord, store, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Scheduler.New: " + e.ToString())
+			return
+		}
+	}
+	_ = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail("Scheduler.Start: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		sched.Drain("test-done")
+	}
+
+	var lgCfg = runtime.GatewayConfig.Default(0)
+	lgCfg.net.bindHost = "127.0.0.1"
+	lgCfg.net.bindPort = 0
+	let logicGw = match runtime.LogicGateway.StartLocal(lgCfg, coord, sched) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("LogicGateway.StartLocal: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		logicGw.Drain()
+	}
+
+	// 2. Start SceneHost + SceneGateway + ScenePlacement.
+	var hostCfg = runtime.SceneHostConfig.Default()
+	hostCfg.hostId = "arena-host-1"
+	hostCfg.net.bindHost = "127.0.0.1"
+	hostCfg.net.bindPort = 0
+	hostCfg.net.advertiseHost = "127.0.0.1"
+	hostCfg.net.advertisePort = 0
+	hostCfg.heartbeatMs = 200
+	hostCfg.hostTtlMs = 4000
+	hostCfg.settlementMaxAttempts = 5
+	hostCfg.settlementBaseBackoffMs = 20
+
+	let settleDelivered = box atomic.Bool.New(false)
+	let roomFactory: runtime.RoomFactory = (res) => {
+		let metaObj = try ParseJsonObject(res.meta)
+		let guildId = try ReqInt(metaObj, "guildId")
+		let bossHp = try ReqInt(metaObj, "bossHp")
+		let rewardGold = try ReqInt(metaObj, "rewardGold")
+		NewArenaRoom(res.roomId, guildId, res.players, bossHp, rewardGold, 20, 5000)
+	}
+
+	let host = match runtime.SceneHost.Start(hostCfg, coord, roomFactory, (outcome) => {
+		let s = try DecodeSettlement(outcome.settlementPayload)
+		let actorId = if s.players.Len() > 0 { s.players[0] } else { outcome.roomId }
+		let settleReqId = 900000 + outcome.roomId
+		let rec = try sched.SubmitCommand(actorId, settleReqId, CMD_SETTLE_MATCH, outcome.settlementPayload)
+		if !rec.ok && rec.errorCode != "already-settled" {
+			return .Err(core.Error.Rejected(rec.errorCode, "settlement rejected"))
+		}
+		(*settleDelivered).Store(true)
+		.Ok(.())
+	}) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("SceneHost.Start: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		host.Drain()
+	}
+
+	var sgCfg = runtime.GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sceneGw = match runtime.SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail("SceneGateway.Start: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		sceneGw.Drain()
+	}
+
+	let placement = runtime.ScenePlacement.New(runtime.PlacementConfig.Default(), coord, host.ControlClient())
+
+	// 3. Connect two players on the Logic channel.
+	let p1Logic = match transport.Conn.Dial("127.0.0.1", logicGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("p1 dial logic: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		p1Logic.Close()
+	}
+
+	let p2Logic = match transport.Conn.Dial("127.0.0.1", logicGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("p2 dial logic: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		p2Logic.Close()
+	}
+
+	match SendLogicLogin(p1Logic, 101) {
+		.Ok(f) => t.Assert(f.kind == "ok", "p1 login failed: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail("p1 login err: " + e.ToString())
+	}
+	match SendLogicLogin(p2Logic, 102) {
+		.Ok(f) => t.Assert(f.kind == "ok", "p2 login failed: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail("p2 login err: " + e.ToString())
+	}
+
+	// Seed Guild(10), Player(101), Player(102) purely through Logic commands.
+	match SendLogicCmd(p1Logic, 1, CMD_INIT_GUILD, EncodeInitGuildReq(10, "IronVanguard")) {
+		.Ok(f) => t.Assert(f.kind == "ok", "init_guild failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match SendLogicCmd(p1Logic, 2, CMD_INIT_PLAYER, EncodeInitPlayerReq(500, 10)) {
+		.Ok(f) => t.Assert(f.kind == "ok", "init p1 failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match SendLogicCmd(p2Logic, 1, CMD_INIT_PLAYER, EncodeInitPlayerReq(100, 10)) {
+		.Ok(f) => t.Assert(f.kind == "ok", "init p2 failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Buy tickets (Player + Guild) & gift ticket (Player 101 -> Player 102).
+	match SendLogicCmd(p1Logic, 3, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 3)) {
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"tickets\":3"), "buy_ticket failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match SendLogicCmd(p1Logic, 4, CMD_GIFT_TICKET, EncodeGiftTicketReq(102, 1)) {
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"receiverTickets\":1"), "gift_ticket failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Rejected business command must roll back cleanly without mutating Player(102).
+	match SendLogicCmd(p2Logic, 2, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 10)) {
+		.Ok(f) => t.Assert(f.kind == "err" && f.body.Contains("insufficient-gold"), "expected insufficient-gold, got: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Start match across ALL 3 entity kinds (Player(101), Player(102), Guild(10), MatchRecord(501))!
+	match SendLogicCmd(p1Logic, 5, CMD_START_MATCH, EncodeStartMatchReq(501, 10, [101, 102], DEFAULT_MATCH_REWARD)) {
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"status\":\"active\""), "start_match failed: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 4. Prepare & Activate scene room via ScenePlacement -> SceneHost.
+	let roomMeta = EncodeRoomMeta(10, 100, DEFAULT_MATCH_REWARD)
+	_ = match placement.PrepareRoom(501, [101, 102], roomMeta) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PrepareRoom: " + e.ToString())
+			return
+		}
+	}
+	let activated = match placement.ActivateRoom(501) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("ActivateRoom: " + e.ToString())
+			return
+		}
+	}
+	let tok1 = activated.tickets.Get(101) ?? ""
+	let tok2 = activated.tickets.Get(102) ?? ""
+	t.Assert(tok1.Len() > 0 && tok2.Len() > 0, "expected single-use scene tickets for both players")
+
+	// 5. Connect both players to SceneGateway (multiplexed over transport.Mux to SceneHost).
+	let p1Scene = match transport.Conn.Dial("127.0.0.1", sceneGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("p1 dial scene: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		p1Scene.Close()
+	}
+
+	let p2Scene = match transport.Conn.Dial("127.0.0.1", sceneGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("p2 dial scene: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		p2Scene.Close()
+	}
+
+	match p1Scene.WriteFrame(core.Frame{
+		kind: "enter"
+		id: 501
+		body: activated.advertiseAddr + "\n101\n" + tok1
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p1Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound" && f.body.Contains("\"bossHp\":100"), "p1 bound failed: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match p2Scene.WriteFrame(core.Frame{
+		kind: "enter"
+		id: 501
+		body: activated.advertiseAddr + "\n102\n" + tok2
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p2Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound" && f.body.Contains("\"bossHp\":100"), "p2 bound failed: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 6. Fight boss on Scene channel WHILE concurrently buying another ticket on Logic channel!
+	let concurrentLogicOk = Channel[Bool].New(1)
+	_ = spawn {
+		match SendLogicCmd(p1Logic, 6, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 1)) {
+			.Ok(f) => {
+				_ = concurrentLogicOk.TrySend(f.kind == "ok" && f.body.Contains("\"tickets\":2"))
+			}
+			.Err(_) => {
+				_ = concurrentLogicOk.TrySend(false)
+			}
+		}
+	}
+
+	match p1Scene.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeAttackInput(40) }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p1Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":60"), "p1 hit 1 mismatch: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match p2Scene.WriteFrame(core.Frame{ kind: "in"; id: 1; body: EncodeAttackInput(35) }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p2Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":25"), "p2 hit 1 mismatch: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match <-concurrentLogicOk {
+		.Some(ok) => t.Assert(ok, "concurrent buy_ticket on Logic channel must succeed during fight")
+		.None => t.Fail("concurrent logic channel closed")
+	}
+
+	// 7. Fatal blow kills boss -> Room seals -> Settlement delivered serially -> rewards persisted!
+	match p1Scene.WriteFrame(core.Frame{ kind: "in"; id: 2; body: EncodeAttackInput(30) }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p1Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":0"), "fatal hit state mismatch: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p1Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p1 sealed frame mismatch: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p2Scene.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p2 sealed frame mismatch: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Wait for settlement + serial `grant_reward` events to commit for both players.
+	var waited = 0
+	var settled = false
+	for waited < 2000 {
+		if (*settleDelivered).Load() {
+			let p1Opt = LoadPlayerFromStore(memStore, 101)
+			let p2Opt = LoadPlayerFromStore(memStore, 102)
+			match p1Opt {
+				.Some(p1) => {
+					match p2Opt {
+						.Some(p2) => {
+							if p1.wins == 1 && p2.wins == 1 {
+								settled = true
+								break
+							}
+						}
+						.None => {}
+					}
+				}
+				.None => {}
+			}
+		}
+		time.SleepMillis(15)
+		waited += 15
+	}
+	t.Assert(settled, "settlement and serial grant_reward events did not complete in time")
+
+	// Verify final atomic state across all 3 entity kinds!
+	match LoadPlayerFromStore(memStore, 101) {
+		.Some(p1) => {
+			t.Assert(p1.gold == 500, "p1 final gold expected 500 (500-150-50+200), got: {p1.gold}")
+			t.Assert(p1.tickets == 2, "p1 final tickets expected 2 (3-1-1+1), got: {p1.tickets}")
+			t.Assert(p1.wins == 1, "p1 wins expected 1")
+		}
+		.None => t.Fail("p1 missing from store")
+	}
+	match LoadPlayerFromStore(memStore, 102) {
+		.Some(p2) => {
+			t.Assert(p2.gold == 300, "p2 final gold expected 300 (100+200), got: {p2.gold}")
+			t.Assert(p2.tickets == 0, "p2 final tickets expected 0")
+			t.Assert(p2.wins == 1, "p2 wins expected 1")
+		}
+		.None => t.Fail("p2 missing from store")
+	}
+	match LoadGuildFromStore(memStore, 10) {
+		.Some(g) => {
+			t.Assert(g.treasury == 40, "guild treasury expected 40, got: {g.treasury}")
+			t.Assert(g.matchesStarted == 1, "guild matchesStarted expected 1")
+			t.Assert(g.bossKills == 1, "guild bossKills expected 1")
+		}
+		.None => t.Fail("guild 10 missing from store")
+	}
+	match LoadMatchFromStore(memStore, 501) {
+		.Some(m) => {
+			t.Assert(m.status == "won", "match status expected won, got: " + m.status)
+		}
+		.None => t.Fail("match 501 missing from store")
+	}
+
+	// Verify transactional outbox recorded lifecycle events.
+	match store.FetchOutbox(1, 32) {
+		.Ok(recs) => t.Assert(recs.Len() >= 5, "expected at least 5 outbox records (2 buys, 1 start, 1 settle, 2 rewards)")
+		.Err(e) => t.Fail("FetchOutbox: " + e.ToString())
+	}
+}

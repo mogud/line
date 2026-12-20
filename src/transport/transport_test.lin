@@ -1,0 +1,688 @@
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import std.net
+import std.strings
+import std.sync
+import std.testing
+import std.time
+
+struct TcpPair {
+	client: net.TcpStream
+	server: net.TcpStream
+}
+
+fun MakeTcpPair(t: ^testing.Test) -> ?TcpPair {
+	var ln = match net.TcpListener.Listen("127.0.0.1", 0) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("TcpListener.Listen failed: " + e)
+			return .None
+		}
+	}
+	let port = ln.Port()
+	let client = match net.TcpStream.Connect("127.0.0.1", port) {
+		.Ok(s) => s
+		.Err(e) => {
+			ln.Close()
+			t.Fail("TcpStream.Connect failed: " + e)
+			return .None
+		}
+	}
+	let server = match ln.Accept() {
+		.Ok(s) => s
+		.Err(e) => {
+			var c = client
+			c.Close()
+			ln.Close()
+			t.Fail("TcpListener.Accept failed: " + e)
+			return .None
+		}
+	}
+	ln.Close()
+	.Some(TcpPair{ client: client; server: server })
+}
+
+fun SendAllRaw(s: net.TcpStream, data: String) -> Bool {
+	var pos = 0
+	for pos < data.Len() {
+		let chunk = if pos == 0 { data } else { data.Slice(pos, data.Len()) }
+		match s.Send(chunk) {
+			.Ok(n) => {
+				if n <= 0 { return false }
+				pos += n
+			}
+			.Err(_) => return false
+		}
+	}
+	true
+}
+
+@Test
+fun TestConnCoalescedMultiFrameReads(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var rawClient = pair.client
+	let serverConn = Conn.FromStream(pair.server, ConnOptions.Default())
+	defer {
+		rawClient.Close()
+		serverConn.Close()
+	}
+
+	// Coalesce 50 frames into one single TCP send.
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < 50 {
+		let body = "msg-" + i.ToString() + "\0\r\nend"
+		let wire = match core.EncodeFrame(core.Frame{ kind: "evt.push"; id: i + 1; body: body }) {
+			.Ok(w) => w
+			.Err(e) => {
+				t.Fail("EncodeFrame failed: " + e.ToString())
+				return
+			}
+		}
+		sb.Append(wire)
+		i += 1
+	}
+	t.Assert(SendAllRaw(rawClient, sb.Build()), "coalesced raw send failed")
+
+	var j = 0
+	for j < 50 {
+		let f = match serverConn.ReadFrame() {
+			.Ok(frame) => frame
+			.Err(e) => {
+				t.Fail("ReadFrame failed at " + j.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Assert(f.kind == "evt.push", "kind mismatch")
+		t.Assert(f.id == j + 1, "id mismatch")
+		t.Assert(f.body == "msg-" + j.ToString() + "\0\r\nend", "body mismatch")
+		j += 1
+	}
+	t.Assert(serverConn.IsHealthy(), "conn should remain healthy after coalesced reads")
+}
+
+@Test
+fun TestConnPartialHeaderAndLargeSplitReads(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	var rawClient = pair.client
+	let opts = ConnOptions{ readTimeoutMs: 2000; writeTimeoutMs: 2000; readChunkBytes: 1024 }
+	let serverConn = Conn.FromStream(pair.server, opts)
+	defer {
+		rawClient.Close()
+		serverConn.Close()
+	}
+
+	// Build 3 frames: a small split frame, a 32 KiB frame, and a trailing coalesced frame.
+	let bigSb = StringBuilder.New()
+	var k = 0
+	for k < 4096 {
+		bigSb.Append("01234567")
+		k += 1
+	}
+	let bigBody = bigSb.Build()
+
+	let w1 = match core.EncodeFrame(core.Frame{ kind: "f1"; id: 11; body: "split-frame-payload" }) {
+		.Ok(w) => w
+		.Err(_) => {
+			t.Fail("encode w1 failed")
+			return
+		}
+	}
+	let w2 = match core.EncodeFrame(core.Frame{ kind: "f2"; id: 22; body: bigBody }) {
+		.Ok(w) => w
+		.Err(_) => {
+			t.Fail("encode w2 failed")
+			return
+		}
+	}
+	let w3 = match core.EncodeFrame(core.Frame{ kind: "f3"; id: 33; body: "tail-after-big" }) {
+		.Ok(w) => w
+		.Err(_) => {
+			t.Fail("encode w3 failed")
+			return
+		}
+	}
+
+	let done = Channel[Bool].New(1)
+	_ = spawn {
+		// Send 2 bytes of w1's 4-byte header, pause, then rest of header + half payload, pause, then rest + w2 + w3.
+		let ok1 = SendAllRaw(rawClient, w1.Slice(0, 2))
+		time.SleepMillis(15)
+		let mid = w1.Len() / 2
+		let ok2 = SendAllRaw(rawClient, w1.Slice(2, mid))
+		time.SleepMillis(15)
+		let ok3 = SendAllRaw(rawClient, w1.Slice(mid, w1.Len()) + w2.Slice(0, 1500))
+		time.SleepMillis(15)
+		let ok4 = SendAllRaw(rawClient, w2.Slice(1500, w2.Len()) + w3)
+		_ = done <- ok1 && ok2 && ok3 && ok4
+	}
+
+	let r1 = match serverConn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read f1 failed: " + e.ToString())
+			return
+		}
+	}
+	let r2 = match serverConn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read f2 failed: " + e.ToString())
+			return
+		}
+	}
+	let r3 = match serverConn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read f3 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(<-done ?? false, "sender coroutine failed")
+	t.Assert(r1.kind == "f1" && r1.id == 11 && r1.body == "split-frame-payload", "f1 mismatch")
+	t.Assert(r2.kind == "f2" && r2.id == 22 && r2.body == bigBody, "f2 large payload mismatch")
+	t.Assert(r3.kind == "f3" && r3.id == 33 && r3.body == "tail-after-big", "f3 tail mismatch")
+	t.Assert(serverConn.IsHealthy(), "conn should stay healthy")
+}
+
+@Test
+fun TestConnReadTimeoutAndClose(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let c1 = Conn.FromStream(pair.client, ConnOptions.Default())
+	let c2 = Conn.FromStream(pair.server, ConnOptions{ readTimeoutMs: 60; writeTimeoutMs: 500; readChunkBytes: 4096 })
+	defer {
+		c1.Close()
+		c2.Close()
+	}
+
+	t.Assert(c2.IsHealthy(), "conn should start healthy")
+	match c2.ReadFrame() {
+		.Ok(_) => t.Fail("expected read timeout error")
+		.Err(e) => t.Assert(e.IsRetryable(), "timeout/io error must be Retryable")
+	}
+	t.Assert(!c2.IsHealthy(), "conn should be marked unhealthy after read timeout/error")
+	c2.Close()
+	c2.Close() // idempotent
+	t.Assert(c2.IsClosed(), "conn should be closed")
+}
+
+@Test
+fun TestServerBoundedSlotsAndGracefulDrain(t: ^testing.Test) {
+	let srv = match Server.Listen(ServerOptions{
+		host: "127.0.0.1"
+		port: 0
+		maxConns: 2
+		readTimeoutMs: 2000
+		writeTimeoutMs: 2000
+		readChunkBytes: 4096
+	}) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Server.Listen failed: " + e.ToString())
+			return
+		}
+	}
+	let port = srv.Port()
+	let entered = Channel[I64].New(4)
+	let completed = box atomic.I64.New(0)
+
+	srv.Start((conn) => {
+		_ = entered.TrySend(1)
+		match conn.ReadFrame() {
+			.Ok(req) => {
+				// Simulate in-flight work that must finish during Shutdown() drain.
+				time.SleepMillis(80)
+				_ = conn.WriteFrame(core.Frame{ kind: "ack"; id: req.id; body: "ok:" + req.body })
+				_ = (*completed).FetchAdd(1)
+			}
+			.Err(_) => {}
+		}
+	})
+
+	let c1 = match Conn.Dial("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			srv.CloseAll()
+			t.Fail("dial c1 failed: " + e.ToString())
+			return
+		}
+	}
+	let c2 = match Conn.Dial("127.0.0.1", port) {
+		.Ok(c) => c
+		.Err(e) => {
+			c1.Close()
+			srv.CloseAll()
+			t.Fail("dial c2 failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		c1.Close()
+		c2.Close()
+	}
+
+	// Wait until both handlers are active inside the server.
+	_ = <-entered
+	_ = <-entered
+	t.Assert(srv.ActiveConns() == 2, "expected 2 active connections")
+
+	// 3rd connection exceeds maxConns=2 and must be rejected/closed immediately.
+	if let .Ok(c3) = Conn.DialWithOptions("127.0.0.1", port, ConnOptions{ readTimeoutMs: 500; writeTimeoutMs: 500; readChunkBytes: 4096 }) {
+		defer {
+			c3.Close()
+		}
+		match c3.ReadFrame() {
+			.Ok(_) => t.Fail("3rd connection should have been rejected")
+			.Err(_) => {}
+		}
+	}
+
+	// Send requests on c1 & c2, then immediately trigger graceful Shutdown().
+	t.Assert(match c1.WriteFrame(core.Frame{ kind: "req"; id: 1; body: "a" }) {
+		.Ok(_) => true
+		.Err(_) => false
+	}, "c1 write failed")
+	t.Assert(match c2.WriteFrame(core.Frame{ kind: "req"; id: 2; body: "b" }) {
+		.Ok(_) => true
+		.Err(_) => false
+	}, "c2 write failed")
+
+	let shutdownDone = Channel[Bool].New(1)
+	_ = spawn {
+		srv.Shutdown()
+		_ = shutdownDone <- true
+	}
+
+	let r1 = match c1.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("c1 reply failed during drain: " + e.ToString())
+			return
+		}
+	}
+	let r2 = match c2.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("c2 reply failed during drain: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(r1.kind == "ack" && r1.body == "ok:a", "c1 reply mismatch")
+	t.Assert(r2.kind == "ack" && r2.body == "ok:b", "c2 reply mismatch")
+
+	t.Assert(<-shutdownDone ?? false, "Shutdown should complete")
+	t.Assert((*completed).Load() == 2, "both in-flight handlers must complete before Shutdown returns")
+	t.Assert(srv.ActiveConns() == 0, "active conns must be 0 after drain")
+}
+
+@Test
+fun TestMuxMaxStreamsChurnOrdering(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let cConn = Conn.FromStream(pair.client, ConnOptions.Default())
+	let sConn = Conn.FromStream(pair.server, ConnOptions.Default())
+
+	// Tight MAX_STREAMS = 1 test first: 50 immediate close -> open cycles.
+	let opts1 = LinkOptions{
+		maxStreams: 1
+		streamRecvCap: 8
+		streamSendCap: 8
+		acceptCap: 16
+		pingIntervalMs: 0
+		pingTimeoutMs: 1000
+	}
+	let cLink1 = Link.NewClient(cConn, opts1)
+	let sLink1 = Link.NewServer(sConn, opts1)
+
+	_ = spawn {
+		for {
+			let st = match sLink1.AcceptStream() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			_ = spawn {
+				defer {
+					st.Close()
+				}
+				if let .Ok(msg) = st.Recv() {
+					_ = st.Send("echo:" + msg)
+				}
+			}
+		}
+	}
+
+	var cycle = 0
+	for cycle < 50 {
+		let st = match cLink1.OpenStream("m" + cycle.ToString()) {
+			.Ok(s) => s
+			.Err(e) => {
+				cLink1.Close()
+				sLink1.Close()
+				t.Fail("OpenStream failed at MAX_STREAMS=1 cycle " + cycle.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		if let .Err(e) = st.Send("p" + cycle.ToString()) {
+			cLink1.Close()
+			sLink1.Close()
+			t.Fail("Send failed at cycle " + cycle.ToString() + ": " + e.ToString())
+			return
+		}
+		let reply = match st.Recv() {
+			.Ok(r) => r
+			.Err(e) => {
+				cLink1.Close()
+				sLink1.Close()
+				t.Fail("Recv failed at cycle " + cycle.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		t.Assert(reply == "echo:p" + cycle.ToString(), "echo mismatch")
+		st.Close()
+		cycle += 1
+	}
+	cLink1.Close()
+	sLink1.Close()
+	cLink1.Wait()
+	sLink1.Wait()
+
+	// Concurrent churn at MAX_STREAMS = 4 with 4 workers x 30 iterations = 120 streams.
+	let pair2 = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let cLink4 = Link.NewClient(Conn.FromStream(pair2.client, ConnOptions.Default()), LinkOptions{
+		maxStreams: 4
+		streamRecvCap: 16
+		streamSendCap: 16
+		acceptCap: 32
+		pingIntervalMs: 0
+		pingTimeoutMs: 1000
+	})
+	let sLink4 = Link.NewServer(Conn.FromStream(pair2.server, ConnOptions.Default()), LinkOptions{
+		maxStreams: 4
+		streamRecvCap: 16
+		streamSendCap: 16
+		acceptCap: 32
+		pingIntervalMs: 0
+		pingTimeoutMs: 1000
+	})
+
+	_ = spawn {
+		for {
+			let st = match sLink4.AcceptStream() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			_ = spawn {
+				defer {
+					st.Close()
+				}
+				if let .Ok(msg) = st.Recv() {
+					_ = st.Send("ok:" + msg)
+				}
+			}
+		}
+	}
+
+	let wg = sync.WaitGroup.New()
+	let failures = box atomic.I64.New(0)
+	var w = 0
+	for w < 4 {
+		let workerId = w
+		wg.Add(1)
+		_ = spawn {
+			defer {
+				wg.Done()
+			}
+			var iter = 0
+			for iter < 30 {
+				let st = match cLink4.OpenStream("w" + workerId.ToString()) {
+					.Ok(s) => s
+					.Err(_) => {
+						_ = (*failures).FetchAdd(1)
+						return
+					}
+				}
+				let payload = workerId.ToString() + ":" + iter.ToString()
+				match st.Send(payload) {
+					.Ok(_) => {}
+					.Err(_) => {
+						st.Close()
+						_ = (*failures).FetchAdd(1)
+						return
+					}
+				}
+				match st.Recv() {
+					.Ok(resp) => {
+						if resp != "ok:" + payload {
+							_ = (*failures).FetchAdd(1)
+						}
+					}
+					.Err(_) => {
+						_ = (*failures).FetchAdd(1)
+					}
+				}
+				st.Close()
+				iter += 1
+			}
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Assert((*failures).Load() == 0, "MAX_STREAMS=4 concurrent churn must have zero ordering failures")
+	t.Assert(cLink4.IsHealthy() && sLink4.IsHealthy(), "links must stay healthy after churn")
+	cLink4.Close()
+	sLink4.Close()
+	cLink4.Wait()
+	sLink4.Wait()
+}
+
+@Test
+fun TestMuxSingleStreamBackpressureIsolation(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let opts = LinkOptions{
+		maxStreams: 16
+		streamRecvCap: 4
+		streamSendCap: 32
+		acceptCap: 16
+		pingIntervalMs: 0
+		pingTimeoutMs: 1000
+	}
+	let cLink = Link.NewClient(Conn.FromStream(pair.client, ConnOptions.Default()), opts)
+	let sLink = Link.NewServer(Conn.FromStream(pair.server, ConnOptions.Default()), opts)
+	defer {
+		cLink.Close()
+		sLink.Close()
+		cLink.Wait()
+		sLink.Wait()
+	}
+
+	let slowAccepted = Channel[Bool].New(1)
+	_ = spawn {
+		for {
+			let st = match sLink.AcceptStream() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			if st.Meta() == "slow" {
+				// Deliberately never call st.Recv() to simulate a stalled consumer.
+				_ = slowAccepted.TrySend(true)
+			} else {
+				_ = spawn {
+					defer {
+						st.Close()
+					}
+					for {
+						match st.Recv() {
+							.Ok(msg) => {
+								if let .Err(_) = st.Send("healthy:" + msg) {
+									return
+								}
+							}
+							.Err(_) => return
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let slowStream = match cLink.OpenStream("slow") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("open slow stream failed: " + e.ToString())
+			return
+		}
+	}
+	let healthyStream = match cLink.OpenStream("healthy") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("open healthy stream failed: " + e.ToString())
+			return
+		}
+	}
+	_ = <-slowAccepted
+
+	// Spam slowStream far past streamRecvCap (4) until server isolates and closes ONLY slowStream.
+	var spam = 0
+	for spam < 40 {
+		_ = slowStream.Send("flood-" + spam.ToString())
+		time.SleepMillis(2)
+		spam += 1
+	}
+
+	// Wait briefly for server's '-' close frame to propagate back to client's slowStream.
+	var waited = 0
+	for !slowStream.IsClosed() && waited < 500 {
+		time.SleepMillis(10)
+		waited += 10
+	}
+	t.Assert(slowStream.IsClosed(), "slow stream should be isolated and closed by backpressure")
+	t.Assert(sLink.Stats().droppedSlowStreams >= 1, "server should record dropped slow stream")
+
+	// Meanwhile, healthyStream must continue working seamlessly on the same Link!
+	var k = 0
+	for k < 20 {
+		let msg = "tick-" + k.ToString()
+		if let .Err(e) = healthyStream.Send(msg) {
+			t.Fail("healthyStream Send failed: " + e.ToString())
+			return
+		}
+		let resp = match healthyStream.Recv() {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("healthyStream Recv failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(resp == "healthy:" + msg, "healthyStream echo mismatch")
+		k += 1
+	}
+	healthyStream.Close()
+	t.Assert(cLink.IsHealthy() && sLink.IsHealthy(), "shared Link must remain healthy despite slow stream")
+}
+
+@Test
+fun TestMuxHeartbeatPingPongAndInterleavedTraffic(t: ^testing.Test) {
+	let pair = match MakeTcpPair(t) {
+		.Some(p) => p
+		.None => return
+	}
+	let opts = LinkOptions{
+		maxStreams: 16
+		streamRecvCap: 32
+		streamSendCap: 32
+		acceptCap: 16
+		pingIntervalMs: 40
+		pingTimeoutMs: 1000
+	}
+	let cLink = Link.NewClient(Conn.FromStream(pair.client, ConnOptions.Default()), opts)
+	let sLink = Link.NewServer(Conn.FromStream(pair.server, ConnOptions.Default()), opts)
+	defer {
+		cLink.Close()
+		sLink.Close()
+		cLink.Wait()
+		sLink.Wait()
+	}
+
+	_ = spawn {
+		for {
+			let st = match sLink.AcceptStream() {
+				.Ok(s) => s
+				.Err(_) => return
+			}
+			_ = spawn {
+				defer {
+					st.Close()
+				}
+				for {
+					match st.Recv() {
+						.Ok(m) => {
+							if let .Err(_) = st.Send("re:" + m) {
+								return
+							}
+						}
+						.Err(_) => return
+					}
+				}
+			}
+		}
+	}
+
+	let st = match cLink.OpenStream("room-1") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("OpenStream failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Interleave explicit pings from both sides, background heartbeats, and stream messages.
+	var i = 0
+	for i < 15 {
+		if let .Err(e) = st.Send("frame-" + i.ToString()) {
+			t.Fail("Send failed: " + e.ToString())
+			return
+		}
+		if i % 5 == 0 {
+			if let .Err(e) = cLink.Ping(1000) {
+				t.Fail("client Ping failed: " + e.ToString())
+				return
+			}
+			if let .Err(e) = sLink.Ping(1000) {
+				t.Fail("server Ping failed: " + e.ToString())
+				return
+			}
+		}
+		let resp = match st.Recv() {
+			.Ok(r) => r
+			.Err(e) => {
+				t.Fail("Recv failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(resp == "re:frame-" + i.ToString(), "interleaved reply mismatch")
+		time.SleepMillis(10)
+		i += 1
+	}
+
+	st.Close()
+	t.Assert(cLink.IsHealthy() && sLink.IsHealthy(), "links must stay healthy across heartbeats")
+}

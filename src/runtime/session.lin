@@ -1,0 +1,240 @@
+//! Online session table with pre-redeem capacity checks and active kick on replacement.
+//!
+//! Guarantees:
+//! 1. Capacity/admission is checked BEFORE redeeming any single-use ticket.
+//! 2. An existing session is NOT kicked until the new login has succeeded.
+//! 3. Replaced connections are actively woken/closed via their `onKick` callback
+//!    outside the mutex (zero I/O under lock).
+//! 4. Session IDs incorporate the shard `epoch` (`(epoch << 32) | seq`), so a
+//!    stale `DetachRoute` from a previous epoch can never collide with a new epoch.
+
+import line.core
+
+pub type KickCallback = () -> Unit
+
+/// Handle returned on successful login, used to detach or verify ownership.
+pub struct SessionHandle {
+	pub playerId: I64
+	pub sessionId: I64
+	pub shardId: I64
+	pub gatewayAddr: String
+}
+
+struct ActiveSession {
+	sessionId: I64
+	gatewayAddr: String
+	onKick: KickCallback
+}
+
+struct SessionState {
+	epoch: I64
+	draining: Bool
+	nextSeq: I64
+	sessions: Map[I64, ActiveSession]
+}
+
+/// Thread-safe session registry for a Scheduler shard.
+pub struct SessionTable {
+	shardId: I64
+	maxSessions: I64
+	routeTtlMs: I64
+	mu: Mutex[SessionState]
+}
+
+def SessionTable {
+	pub fun New(shardId: I64, maxSessions: I64, routeTtlMs: I64) -> SessionTable {
+		let cap = if maxSessions < 1 { 10000 } else { maxSessions }
+		let ttl = if routeTtlMs < 100 { 30000 } else { routeTtlMs }
+		SessionTable{
+			shardId: shardId
+			maxSessions: cap
+			routeTtlMs: ttl
+			mu: Mutex[SessionState].New(SessionState{
+			epoch: 1
+			draining: false
+			nextSeq: 0
+			sessions: [:]
+		})
+		}
+	}
+
+	/// Sets the active shard fencing epoch used to namespace generated `sessionId`s.
+	pub fun SetEpoch(self, epoch: I64) {
+		if epoch <= 0 { return }
+		self.mu.With((st) => {
+			st.epoch = epoch
+		})
+	}
+
+	pub fun ActiveCount(self) -> I64 {
+		let count = box 0
+		self.mu.With((st) => {
+			*count = st.sessions.Len()
+		})
+		*count
+	}
+
+	pub fun IsOnline(self, playerId: I64) -> Bool {
+		let online = box false
+		self.mu.With((st) => {
+			if let .Some(_) = st.sessions.Get(playerId) {
+				*online = true
+			}
+		})
+		*online
+	}
+
+	/// Checks admission capacity BEFORE redeeming a single-use ticket.
+	/// An already-online player is always allowed to replace their own session
+	/// unless the table is draining.
+	pub fun CheckAdmission(self, playerId: I64) -> Unit ! core.Error {
+		if playerId <= 0 {
+			return .Err(core.Error.Invalid("player-id", "playerId must be > 0"))
+		}
+		let err = box Option[core.Error].None
+		self.mu.With((st) => {
+			if st.draining {
+				*err = .Some(core.Error.Busy("draining", "scheduler is draining"))
+				return
+			}
+			let alreadyOnline = st.sessions.Has(playerId)
+			if !alreadyOnline && st.sessions.Len() >= self.maxSessions {
+				*err = .Some(core.Error.Busy("session-capacity", "max sessions reached"))
+			}
+		})
+		match *err {
+			.Some(e) => .Err(e)
+			.None => .Ok(.())
+		}
+	}
+
+	/// Authenticates a player using a single-use Coordinator ticket.
+	///
+	/// Order of operations:
+	/// 1. Check capacity/admission (no ticket burned if full or draining).
+	/// 2. Redeem single-use ticket via `coord.RedeemTicket`.
+	/// 3. Bind new route in `coord.BindRoute` (old session untouched if this fails).
+	/// 4. Atomically install new session; if replaced, invoke old `onKick()` outside lock.
+	pub fun LoginWithTicket(self, coord: Coordinator, playerId: I64, token: String, gatewayAddr: String, onKick: KickCallback) -> SessionHandle ! core.Error {
+		try self.CheckAdmission(playerId)
+		let ticketOpt = try coord.RedeemTicket(token)
+		let ticket = match ticketOpt {
+			.Some(t) => t
+			.None => return .Err(core.Error.Rejected("invalid-ticket", "ticket missing, expired, or already used"))
+		}
+		if ticket.playerId != playerId {
+			return .Err(core.Error.Rejected("ticket-player-mismatch", "ticket does not belong to player"))
+		}
+		if ticket.kind != "logic" && ticket.kind.Len() > 0 {
+			return .Err(core.Error.Rejected("ticket-kind-mismatch", "unexpected ticket kind: " + ticket.kind))
+		}
+		self.InstallSession(coord, playerId, gatewayAddr, onKick)
+	}
+
+	/// Installs or replaces a player session directly (for trusted/in-process login).
+	pub fun InstallSession(self, coord: Coordinator, playerId: I64, gatewayAddr: String, onKick: KickCallback) -> SessionHandle ! core.Error {
+		try self.CheckAdmission(playerId)
+		let newSessionId = box 0
+		self.mu.With((st) => {
+			st.nextSeq += 1
+			*newSessionId = st.epoch << 32 | st.nextSeq
+		})
+
+		let sid = *newSessionId
+		let route = PlayerRoute{
+			playerId: playerId
+			shardId: self.shardId
+			sessionId: sid
+			gatewayAddr: gatewayAddr
+		}
+		// Bind route BEFORE touching or kicking any existing session.
+		try coord.BindRoute(playerId, route, self.routeTtlMs)
+
+		let installErr = box Option[core.Error].None
+		let kickedCallback = box Option[KickCallback].None
+		self.mu.With((st) => {
+			if st.draining {
+				*installErr = .Some(core.Error.Busy("draining", "scheduler is draining"))
+				return
+			}
+			let existingOpt = st.sessions.Get(playerId)
+			let alreadyOnline = match existingOpt {
+				.Some(_) => true
+				.None => false
+			}
+			if !alreadyOnline && st.sessions.Len() >= self.maxSessions {
+				*installErr = .Some(core.Error.Busy("session-capacity", "max sessions reached"))
+				return
+			}
+			if let .Some(old) = existingOpt {
+				if old.sessionId > sid {
+					*installErr = .Some(core.Error.Busy("session-superseded", "newer login already installed"))
+					return
+				}
+				*kickedCallback = .Some(old.onKick)
+			}
+			st.sessions.Set(playerId, ActiveSession{ sessionId: sid; gatewayAddr: gatewayAddr; onKick: onKick })
+		})
+
+		if let .Some(e) = *installErr {
+			// Roll back our newly bound route without disturbing any existing session.
+			_ = coord.DetachRoute(playerId, sid)
+			return .Err(e)
+		}
+
+		// Actively wake/close the replaced connection OUTSIDE the mutex.
+		if let .Some(cb) = *kickedCallback {
+			cb()
+		}
+
+		.Ok(SessionHandle{
+			playerId: playerId
+			sessionId: sid
+			shardId: self.shardId
+			gatewayAddr: gatewayAddr
+		})
+	}
+
+	/// Detaches a session only if `sessionId` matches the currently installed session.
+	pub fun Logout(self, coord: Coordinator, playerId: I64, sessionId: I64) {
+		let removed = box false
+		self.mu.With((st) => {
+			if let .Some(cur) = st.sessions.Get(playerId) {
+				if cur.sessionId == sessionId {
+					_ = st.sessions.Delete(playerId)
+					*removed = true
+				}
+			}
+		})
+		if *removed {
+			_ = coord.DetachRoute(playerId, sessionId)
+		}
+	}
+
+	/// Marks draining, clears all sessions, kicks all active connections, and detaches routes.
+	pub fun DrainAndKickAll(self, coord: Coordinator) {
+		let kicked: List[KickCallback] = []
+		let detachIds: List[I64] = []
+		let detachSids: List[I64] = []
+		self.mu.With((st) => {
+			st.draining = true
+			for pid in st.sessions.Keys() {
+				if let .Some(s) = st.sessions.Get(pid) {
+					kicked.Push(s.onKick)
+					detachIds.Push(pid)
+					detachSids.Push(s.sessionId)
+				}
+			}
+			let empty: Map[I64, ActiveSession] = [:]
+			st.sessions = empty
+		})
+		for cb in kicked {
+			cb()
+		}
+		var i = 0
+		for i < detachIds.Len() {
+			_ = coord.DetachRoute(detachIds[i], detachSids[i])
+			i += 1
+		}
+	}
+}

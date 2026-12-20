@@ -1,0 +1,227 @@
+//! Stateless SceneGateway multiplexing client TCP connections onto one shared
+//! `transport.Link` per SceneHost.
+//!
+//! Client wire protocol (`core.Frame`):
+//! 1. Client sends `"enter"` (`id = roomId`, `body = "<hostAddr>\n<playerId>\n<token>"`)
+//!    -> Gateway opens a multiplexed `transport.Stream` on the shared `Link` to
+//!       `hostAddr` with `meta = "<roomId>\n<playerId>\n<token>"`.
+//! 2. Subsequent client `"in"` (`id = seq`, `body = payload`) frames are forwarded
+//!    as `"in\n<seq>\n<payload>"` on the stream.
+//! 3. Messages from SceneHost on the stream (`"bound\n..."`, `"state\n..."`,
+//!    `"sealed\n..."`, `"err\n..."`) are forwarded back to the client as `core.Frame`
+//!    (`kind = first line`, `body = remainder`).
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import line.transport
+
+struct GatewayLinkPool {
+	links: Map[String, transport.Link]
+}
+
+/// Stateless SceneGateway (K8s Deployment role).
+pub struct SceneGateway {
+	pub cfg: GatewayConfig
+	pub health: HealthState
+	server: transport.Server
+	poolMu: Mutex[GatewayLinkPool]
+	stopping: ^atomic.Bool
+}
+
+def SceneGateway {
+	pub fun Start(cfg: GatewayConfig) -> SceneGateway ! core.Error {
+		try cfg.Validate()
+		let srv = try transport.Server.Listen(transport.ServerOptions{
+			host: cfg.net.bindHost
+			port: cfg.net.bindPort
+			maxConns: cfg.maxConnections
+			readTimeoutMs: cfg.readTimeoutMs
+			writeTimeoutMs: cfg.writeTimeoutMs
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		})
+		let gw = SceneGateway{
+			cfg: cfg
+			health: HealthState.New()
+			server: srv
+			poolMu: Mutex[GatewayLinkPool].New(GatewayLinkPool{ links: [:] })
+			stopping: box atomic.Bool.New(false)
+		}
+		gw.health.SetReady(true)
+		gw.server.Start((conn) => { gw.serveClient(conn) })
+		.Ok(gw)
+	}
+
+	pub fun Port(self) -> I64 {
+		self.server.Port()
+	}
+
+	pub fun ActiveConns(self) -> I64 {
+		self.server.ActiveConns()
+	}
+
+	/// Returns an existing healthy `transport.Link` to `hostAddr`, or dials a new one.
+	/// Never holds `poolMu` across TCP `Dial`.
+	fun getOrDialLink(self, hostAddr: String) -> transport.Link ! core.Error {
+		let existing = box Option[transport.Link].None
+		self.poolMu.With((p) => {
+			if let .Some(l) = p.links.Get(hostAddr) {
+				if l.IsHealthy() {
+					*existing = .Some(l)
+				} else {
+					_ = p.links.Delete(hostAddr)
+				}
+			}
+		})
+		if let .Some(l) = *existing {
+			return .Ok(l)
+		}
+
+		let hp = try ParseHostPort(hostAddr)
+		let conn = try transport.Conn.DialWithOptions(hp.host, hp.port, transport.ConnOptions{
+			readTimeoutMs: 0
+			writeTimeoutMs: self.cfg.writeTimeoutMs
+			readChunkBytes: transport.DEFAULT_READ_CHUNK_BYTES
+		})
+		let created = transport.Link.NewClient(conn, transport.LinkOptions.Default())
+		let winner = box created
+		let duplicate = box false
+		self.poolMu.With((p) => {
+			if let .Some(cur) = p.links.Get(hostAddr) {
+				if cur.IsHealthy() {
+					*winner = cur
+					*duplicate = true
+					return
+				}
+			}
+			p.links.Set(hostAddr, created)
+		})
+		if *duplicate {
+			created.Close()
+		}
+		.Ok(*winner)
+	}
+
+	fun serveClient(self, clientConn: transport.Conn) {
+		defer {
+			clientConn.Close()
+		}
+		let enterFrame = match clientConn.ReadFrame() {
+			.Ok(f) => f
+			.Err(_) => return
+		}
+		if enterFrame.kind != "enter" || enterFrame.id <= 0 {
+			_ = clientConn.WriteFrame(core.Frame{
+				kind: "err"
+				id: enterFrame.id
+				body: "invalid:enter:first frame must be 'enter' with roomId > 0"
+			})
+			return
+		}
+		let enterParts = ParseThreeLines(enterFrame.body)
+		let hostAddr = enterParts.a
+		let playerStr = enterParts.b
+		let token = enterParts.c
+		if hostAddr.Len() == 0 || playerStr.Len() == 0 || token.Len() == 0 {
+			_ = clientConn.WriteFrame(core.Frame{
+				kind: "err"
+				id: enterFrame.id
+				body: "invalid:enter:expected hostAddr\\nplayerId\\ntoken"
+			})
+			return
+		}
+
+		let link = match self.getOrDialLink(hostAddr) {
+			.Ok(l) => l
+			.Err(e) => {
+				_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: enterFrame.id; body: FormatErrorBody(e) })
+				return
+			}
+		}
+
+		let meta = enterFrame.id.ToString() + "\n" + playerStr + "\n" + token
+		let stream = match link.OpenStream(meta) {
+			.Ok(s) => s
+			.Err(e) => {
+				_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: enterFrame.id; body: FormatErrorBody(e) })
+				return
+			}
+		}
+		defer {
+			stream.Close()
+		}
+
+		let done = Channel[I64].New(2)
+		// Downstream pump: SceneHost stream -> Client TCP Conn.
+		_ = spawn {
+			defer {
+				clientConn.Close()
+				_ = done.TrySend(1)
+			}
+			for !(*self.stopping).Load() {
+				let msg = match stream.Recv() {
+					.Ok(m) => m
+					.Err(_) => return
+				}
+				let pair = SplitFirstLine(msg)
+				if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: pair.head; id: enterFrame.id; body: pair.tail }) {
+					return
+				}
+			}
+		}
+
+		// Upstream pump: Client TCP Conn -> SceneHost stream.
+		_ = spawn {
+			defer {
+				stream.Close()
+				_ = done.TrySend(1)
+			}
+			for !(*self.stopping).Load() {
+				let f = match clientConn.ReadFrame() {
+					.Ok(frame) => frame
+					.Err(_) => return
+				}
+				if f.kind == "in" {
+					if let .Err(_) = stream.Send("in\n" + f.id.ToString() + "\n" + f.body) {
+						return
+					}
+				} else if f.kind == "ping" {
+					if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: "pong"; id: f.id; body: f.body }) {
+						return
+					}
+				} else {
+					_ = clientConn.WriteFrame(core.Frame{
+						kind: "err"
+						id: f.id
+						body: "invalid:scene-frame:unsupported kind " + f.kind
+					})
+				}
+			}
+		}
+
+		_ = <-done
+		clientConn.Close()
+		stream.Close()
+		_ = <-done
+	}
+
+	/// Flips readiness false, closes client listener & connections, and tears down all mux links.
+	pub fun Drain(self) {
+		if !(*self.stopping).CompareExchange(false, true) { return }
+		self.health.StartDrain()
+		self.server.CloseAll()
+		let links: List[transport.Link] = []
+		self.poolMu.With((p) => {
+			for l in p.links.Values() {
+				links.Push(l)
+			}
+			let empty: Map[String, transport.Link] = [:]
+			p.links = empty
+		})
+		for l in links {
+			l.Close()
+			l.Wait()
+		}
+	}
+}

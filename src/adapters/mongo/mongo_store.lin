@@ -1,0 +1,506 @@
+//! MongoDB 8.0+ `runtime.Store` adapter built directly on `lin-community/mongo`.
+//!
+//! Implements standard multi-document snapshot transactions with:
+//! - Unconditional monotonic shard epoch claiming (`findAndModify` `$inc` + upsert)
+//! - In-transaction shard epoch fencing
+//! - Idempotent receipt lookup + `id-reused` body/command mismatch detection
+//! - Atomic persistence of `core.PlayerEvent`s alongside the receipt for safe replay
+//! - Batched `$in` entity loading and optimistic version CAS on mutations
+//! - Transactional `line_outbox` inserts + `EnsureIndexes`
+//!
+//! Intentionally clean and standard: no single-doc pending buffering or async archive.
+
+import line.core
+import line.runtime
+import mongo
+import mongo.bson
+import std.strings
+
+/// Cloud-native configuration for `MongoStore`.
+///
+/// Defaults use service DNS name `"mongo"` (never hardcoded `127.0.0.1`).
+pub struct Config {
+	pub host: String
+	pub port: I64
+	pub database: String
+	pub username: String
+	pub password: String
+	pub authDb: String
+	pub replicaSet: String
+	pub poolSize: I64
+	pub waitMs: I64
+	pub idleMs: I64
+	pub ioMs: I64
+	pub attempts: I64
+	pub commitAttempts: I64
+	pub shardsCollection: String
+	pub entitiesCollection: String
+	pub receiptsCollection: String
+	pub outboxCollection: String
+}
+
+def Config {
+	pub fun Default() -> Config {
+		Config{
+			host: "mongo"
+			port: 27017
+			database: "line"
+			username: ""
+			password: ""
+			authDb: "admin"
+			replicaSet: ""
+			poolSize: 16
+			waitMs: 2000
+			idleMs: 30000
+			ioMs: 5000
+			attempts: 4
+			commitAttempts: 3
+			shardsCollection: "line_shards"
+			entitiesCollection: "line_entities"
+			receiptsCollection: "line_receipts"
+			outboxCollection: "line_outbox"
+		}
+	}
+
+	pub fun FromEnv() -> Config ! core.Error {
+		let d = Config.Default()
+		let cfg = Config{
+			host: runtime.EnvString("LINE_MONGO_HOST", d.host)
+			port: try runtime.EnvI64("LINE_MONGO_PORT", d.port)
+			database: runtime.EnvString("LINE_MONGO_DB", d.database)
+			username: runtime.EnvString("LINE_MONGO_USER", d.username)
+			password: runtime.EnvString("LINE_MONGO_PASSWORD", d.password)
+			authDb: runtime.EnvString("LINE_MONGO_AUTH_DB", d.authDb)
+			replicaSet: runtime.EnvString("LINE_MONGO_REPLICA_SET", d.replicaSet)
+			poolSize: try runtime.EnvI64("LINE_MONGO_POOL_SIZE", d.poolSize)
+			waitMs: try runtime.EnvI64("LINE_MONGO_WAIT_MS", d.waitMs)
+			idleMs: try runtime.EnvI64("LINE_MONGO_IDLE_MS", d.idleMs)
+			ioMs: try runtime.EnvI64("LINE_MONGO_IO_MS", d.ioMs)
+			attempts: try runtime.EnvI64("LINE_MONGO_ATTEMPTS", d.attempts)
+			commitAttempts: try runtime.EnvI64("LINE_MONGO_COMMIT_ATTEMPTS", d.commitAttempts)
+			shardsCollection: runtime.EnvString("LINE_MONGO_SHARDS_COL", d.shardsCollection)
+			entitiesCollection: runtime.EnvString("LINE_MONGO_ENTITIES_COL", d.entitiesCollection)
+			receiptsCollection: runtime.EnvString("LINE_MONGO_RECEIPTS_COL", d.receiptsCollection)
+			outboxCollection: runtime.EnvString("LINE_MONGO_OUTBOX_COL", d.outboxCollection)
+		}
+		try cfg.Validate()
+		.Ok(cfg)
+	}
+
+	pub fun Validate(self) -> Unit ! core.Error {
+		if self.host.Len() == 0 {
+			return .Err(core.Error.Invalid("mongo-config", "host must not be empty"))
+		}
+		if self.port < 1 || self.port > 65535 {
+			return .Err(core.Error.Invalid("mongo-config", "port out of range 1..65535"))
+		}
+		if self.database.Len() == 0 || self.authDb.Len() == 0 {
+			return .Err(core.Error.Invalid("mongo-config", "database and authDb must not be empty"))
+		}
+		if self.poolSize < 1 || self.poolSize > 1024 {
+			return .Err(core.Error.Invalid("mongo-config", "poolSize must be in 1..1024"))
+		}
+		if self.ioMs < 1 || self.waitMs < 0 || self.idleMs < 0 {
+			return .Err(core.Error.Invalid("mongo-config", "invalid timeout options"))
+		}
+		if self.attempts < 1 || self.attempts > 32 || self.commitAttempts < 1 || self.commitAttempts > 16 {
+			return .Err(core.Error.Invalid("mongo-config", "invalid retry attempt limits"))
+		}
+		if self.shardsCollection.Len() == 0 || self.entitiesCollection.Len() == 0 || self.receiptsCollection.Len() == 0 || self.outboxCollection.Len() == 0 {
+			return .Err(core.Error.Invalid("mongo-config", "collection names must not be empty"))
+		}
+		.Ok(.())
+	}
+}
+
+/// MongoDB-backed `runtime.Store` using `lin-community/mongo`.
+pub struct MongoStore {
+	client: mongo.Client
+	ioMs: I64
+	shardsCol: String
+	entitiesCol: String
+	receiptsCol: String
+	outboxCol: String
+}
+
+fun MapMongoError(err: mongo.Error) -> core.Error {
+	if err.kind == .Busy { return core.Error.Busy("mongo-busy", err.message) }
+	if err.kind == .Invalid {
+		return core.Error.Invalid("mongo-invalid", err.message)
+	}
+	if err.transient || err.retryable || err.commitUnknown || err.kind == .Connect || err.kind == .Uncertain || err.kind == .Duplicate {
+		return core.Error.Retryable("mongo-transient", err.message)
+	}
+	core.Error.Internal("mongo-error", err.message)
+}
+
+fun MapMongoResult[T](res: T ! mongo.Error) -> T ! core.Error {
+	match res {
+		.Ok(v) => .Ok(v)
+		.Err(e) => .Err(MapMongoError(e))
+	}
+}
+
+fun ReceiptId(actorId: I64, requestId: I64) -> String {
+	actorId.ToString() + ":" + requestId.ToString()
+}
+
+fun OutboxId(intent: core.TxIntent, seq: I64) -> String {
+	intent.shardId.ToString() + ":" + intent.actorId.ToString() + ":" + intent.requestId.ToString() + ":" + seq.ToString()
+}
+
+fun EncodePlayerEvents(events: List[core.PlayerEvent]) -> List[bson.Value] {
+	let items: List[bson.Value] = []
+	for ev in events {
+		let doc = bson.D().Long("targetPlayerId", ev.targetPlayerId).Str("name", ev.name).Str("payload", ev.payload)
+		items.Push(bson.Value.Object(doc))
+	}
+	items
+}
+
+fun DecodePlayerEvents(doc: bson.Document) -> List[core.PlayerEvent] ! mongo.Error {
+	let out: List[core.PlayerEvent] = []
+	let items = match doc.Items("playerEvents") {
+		.Some(arr) => arr
+		.None => return .Ok(out)
+	}
+	for val in items {
+		if let .Object(evDoc) = val {
+			let targetPlayerId = match evDoc.Number("targetPlayerId") {
+				.Some(n) => n
+				.None => return .Err(mongo.Failure(.Protocol, "mongo: malformed playerEvent targetPlayerId"))
+			}
+			let name = match evDoc.Text("name") {
+				.Some(s) => s
+				.None => return .Err(mongo.Failure(.Protocol, "mongo: malformed playerEvent name"))
+			}
+			let payload = evDoc.Text("payload") ?? ""
+			out.Push(core.PlayerEvent{ targetPlayerId: targetPlayerId; name: name; payload: payload })
+		} else {
+			return .Err(mongo.Failure(.Protocol, "mongo: malformed playerEvent element"))
+		}
+	}
+	.Ok(out)
+}
+
+fun EncodeReceiptDoc(id: String, r: core.Receipt, events: List[core.PlayerEvent]) -> bson.Document {
+	bson.D().Str("_id", id).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events))
+}
+
+fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
+	let actorId = match doc.Number("actorId") {
+		.Some(n) => n
+		.None => return .Err(mongo.Failure(.Protocol, "mongo: receipt missing actorId"))
+	}
+	let requestId = match doc.Number("requestId") {
+		.Some(n) => n
+		.None => return .Err(mongo.Failure(.Protocol, "mongo: receipt missing requestId"))
+	}
+	let command = match doc.Text("command") {
+		.Some(s) => s
+		.None => return .Err(mongo.Failure(.Protocol, "mongo: receipt missing command"))
+	}
+	let body = doc.Text("body") ?? ""
+	let ok = doc.Flag("ok") ?? false
+	let reply = doc.Text("reply") ?? ""
+	let errorCode = doc.Text("errorCode") ?? ""
+	let events = try DecodePlayerEvents(doc)
+	.Ok(runtime.TxResult{
+		receipt: core.Receipt{
+		actorId: actorId
+		requestId: requestId
+		command: command
+		body: body
+		ok: ok
+		reply: reply
+		errorCode: errorCode
+	}
+		playerEvents: events
+		replayed: true
+	})
+}
+
+fun EncodeEntityDoc(m: core.Mutation) -> bson.Document {
+	bson.D().Str("_id", m.key.KeyString()).Str("kind", m.key.kind).Long("entityId", m.key.id).Long("version", m.nextVersion).Str("data", m.data)
+}
+
+fun EncodeOutboxDoc(id: String, intent: core.TxIntent, seq: I64, ev: core.OutboxEvent) -> bson.Document {
+	bson.D().Str("_id", id).Long("shardId", intent.shardId).Long("epoch", intent.epoch).Long("actorId", intent.actorId).Long("requestId", intent.requestId).Long("seq", seq).Str("topic", ev.topic).Str("payload", ev.payload).BoolVal("acked", false)
+}
+
+fun DecodeOutboxDoc(doc: bson.Document) -> runtime.OutboxRecord ! core.Error {
+	let id = match doc.Text("_id") {
+		.Some(s) => s
+		.None => return .Err(core.Error.Internal("mongo-decode", "outbox missing _id"))
+	}
+	let shardId = match doc.Number("shardId") {
+		.Some(n) => n
+		.None => return .Err(core.Error.Internal("mongo-decode", "outbox missing shardId"))
+	}
+	let actorId = match doc.Number("actorId") {
+		.Some(n) => n
+		.None => return .Err(core.Error.Internal("mongo-decode", "outbox missing actorId"))
+	}
+	let requestId = match doc.Number("requestId") {
+		.Some(n) => n
+		.None => return .Err(core.Error.Internal("mongo-decode", "outbox missing requestId"))
+	}
+	let topic = match doc.Text("topic") {
+		.Some(s) => s
+		.None => return .Err(core.Error.Internal("mongo-decode", "outbox missing topic"))
+	}
+	let payload = doc.Text("payload") ?? ""
+	.Ok(runtime.OutboxRecord{
+		id: id
+		shardId: shardId
+		actorId: actorId
+		requestId: requestId
+		topic: topic
+		payload: payload
+	})
+}
+
+def MongoStore {
+	/// Opens a MongoDB client handle (lazy dialing on first operation or `Ping`/`EnsureIndexes`).
+	pub fun Open(cfg: Config) -> MongoStore ! core.Error {
+		try cfg.Validate()
+		let opts = mongo.Options{
+			host: cfg.host
+			port: cfg.port
+			database: cfg.database
+			username: cfg.username
+			password: cfg.password
+			authDb: cfg.authDb
+			replicaSet: cfg.replicaSet
+			poolSize: cfg.poolSize
+			waitMs: cfg.waitMs
+			idleMs: cfg.idleMs
+			ioMs: cfg.ioMs
+			attempts: cfg.attempts
+			commitAttempts: cfg.commitAttempts
+		}
+		let client = try MapMongoResult[mongo.Client](mongo.Open(opts))
+		.Ok(MongoStore{
+			client: client
+			ioMs: cfg.ioMs
+			shardsCol: cfg.shardsCollection
+			entitiesCol: cfg.entitiesCollection
+			receiptsCol: cfg.receiptsCollection
+			outboxCol: cfg.outboxCollection
+		})
+	}
+
+	/// Verifies connectivity to MongoDB.
+	pub fun Ping(self) -> Unit ! core.Error {
+		MapMongoResult[Unit](self.client.Ping())
+	}
+
+	/// Idempotently creates required collections and indexes, including the
+	/// FIFO consumption index on `line_outbox`.
+	pub fun EnsureIndexes(self) -> Unit ! core.Error {
+		let outboxIdx = bson.D().Str("name", "idx_outbox_shard_acked_fifo").Doc("key", bson.D().Int("shardId", 1).Int("acked", 1).Int("epoch", 1).Int("requestId", 1).Int("seq", 1))
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.outboxCol).ArrayOf("indexes", [bson.Value.Object(outboxIdx)])))
+
+		let receiptIdx = bson.D().Str("name", "idx_receipt_actor_req").Doc("key", bson.D().Int("actorId", 1).Int("requestId", 1)).BoolVal("unique", true)
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.receiptsCol).ArrayOf("indexes", [bson.Value.Object(receiptIdx)])))
+
+		let entityIdx = bson.D().Str("name", "idx_entity_kind_id").Doc("key", bson.D().Int("kind", 1).Int("entityId", 1)).BoolVal("unique", true)
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.entitiesCol).ArrayOf("indexes", [bson.Value.Object(entityIdx)])))
+		.Ok(.())
+	}
+
+	/// Unconditionally and atomically increments the fencing epoch for `shardId`
+	/// via majority-acknowledged `findAndModify` (`$inc` + upsert).
+	pub fun ClaimEpoch(self, shardId: I64) -> I64 ! core.Error {
+		let wc = bson.D().Str("w", "majority").Long("wtimeout", self.ioMs)
+		let cmd = bson.D().Str("findAndModify", self.shardsCol).Doc("query", bson.D().Long("_id", shardId)).Doc("update", bson.D().Doc("$inc", bson.D().Long("epoch", 1))).BoolVal("new", true).BoolVal("upsert", true).Doc("writeConcern", wc)
+		let reply = try MapMongoResult[bson.Document](self.client.Command(cmd))
+		let valueDoc = match reply.Child("value") {
+			.Some(d) => d
+			.None => return .Err(core.Error.Internal("mongo-epoch", "findAndModify missing value doc"))
+		}
+		match valueDoc.Number("epoch") {
+			.Some(ep) => .Ok(ep)
+			.None => .Err(core.Error.Internal("mongo-epoch", "findAndModify missing epoch field"))
+		}
+	}
+
+	/// Executes an idempotent, epoch-fenced multi-document snapshot transaction.
+	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
+		let rId = ReceiptId(intent.actorId, intent.requestId)
+		let appErr = box Option[core.Error].None
+
+		let txRes = mongo.WithTransaction[runtime.TxResult](self.client, (tx) => {
+			*appErr = .None
+
+			// 1. Shard epoch fencing check inside snapshot transaction.
+			let shardDoc = try tx.FindOne(self.shardsCol, bson.D().Long("_id", intent.shardId))
+			let curEpoch = match shardDoc {
+				.Some(d) => d.Number("epoch") ?? 0
+				.None => 0
+			}
+			if curEpoch != intent.epoch {
+				*appErr = .Some(core.Error.Fenced("stale-epoch", "shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString()))
+				return .Err(mongo.Failure(.Application, "fenced"))
+			}
+
+			// 2. Idempotent receipt lookup + id-reused mismatch detection.
+			if let .Some(rDoc) = try tx.FindOne(self.receiptsCol, bson.D().Str("_id", rId)) {
+				let decoded = try DecodeReceiptDoc(rDoc)
+				if decoded.receipt.command != intent.command || decoded.receipt.body != intent.body {
+					*appErr = .Some(core.Error.Invalid("id-reused", "request id reused with different command or body"))
+					return .Err(mongo.Failure(.Application, "id-reused"))
+				}
+				return .Ok(decoded)
+			}
+
+			// 3. Batch load participant entities in a single `$in` round-trip.
+			let idValues: List[bson.Value] = []
+			for k in keys {
+				idValues.Push(bson.Value.Text(k.KeyString()))
+			}
+			let filter = bson.D().Doc("_id", bson.D().ArrayOf("$in", idValues))
+			let docs = try tx.Find(self.entitiesCol, filter, bson.D(), keys.Len())
+			let byId: Map[String, bson.Document] = [:]
+			for d in docs {
+				if let .Some(idStr) = d.Text("_id") {
+					byId.Set(idStr, d)
+				}
+			}
+
+			let loaded: List[core.Snapshot] = []
+			for k in keys {
+				let ks = k.KeyString()
+				match byId.Get(ks) {
+					.Some(d) => {
+						let ver = d.Number("version") ?? 0
+						let data = d.Text("data") ?? ""
+						loaded.Push(core.Snapshot{
+							key: k
+							version: ver
+							data: data
+							exists: true
+						})
+					}
+					.None => {
+						loaded.Push(core.Snapshot{
+							key: k
+							version: 0
+							data: ""
+							exists: false
+						})
+					}
+				}
+			}
+
+			// 4. Execute business logic against TxContext.
+			let ctx = box core.TxContext.New(loaded)
+			match run(ctx) {
+				.Err(e) => {
+					if e.kind == .Rejected {
+						let rejected = core.Receipt{
+							actorId: intent.actorId
+							requestId: intent.requestId
+							command: intent.command
+							body: intent.body
+							ok: false
+							reply: ""
+							errorCode: e.code
+						}
+						try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, rejected, []))
+						return .Ok(runtime.TxResult{ receipt: rejected; playerEvents: []; replayed: false })
+					}
+					*appErr = .Some(e)
+					return .Err(mongo.Failure(.Application, "tx-aborted"))
+				}
+				.Ok(reply) => {
+					// 5. Apply optimistic CAS mutations.
+					let mutations = ctx.Mutations()
+					for m in mutations {
+						if !m.existed {
+							try tx.Insert(self.entitiesCol, EncodeEntityDoc(m))
+						} else {
+							let mFilter = bson.D().Str("_id", m.key.KeyString()).Long("version", m.expectedVersion)
+							let mUpdate = bson.D().Doc("$set", bson.D().Long("version", m.nextVersion).Str("data", m.data))
+							let affected = try tx.Update(self.entitiesCol, mFilter, mUpdate, false)
+							if affected != 1 {
+								*appErr = .Some(core.Error.Retryable("write-conflict", "entity version conflict on " + m.key.KeyString()))
+								return .Err(mongo.Failure(.Application, "write-conflict"))
+							}
+						}
+					}
+
+					// 6. Insert transactional outbox records (ordered by monotonic epoch + requestId + seq, zero clock dependency).
+					var seq = 0
+					for ev in ctx.outbox {
+						let oid = OutboxId(intent, seq)
+						try tx.Insert(self.outboxCol, EncodeOutboxDoc(oid, intent, seq, ev))
+						seq += 1
+					}
+
+					// 7. Insert committed receipt with persisted playerEvents for replay safety.
+					let receipt = core.Receipt{
+						actorId: intent.actorId
+						requestId: intent.requestId
+						command: intent.command
+						body: intent.body
+						ok: true
+						reply: reply
+						errorCode: ""
+					}
+					try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, receipt, ctx.playerEvents))
+					.Ok(runtime.TxResult{ receipt: receipt; playerEvents: ctx.playerEvents; replayed: false })
+				}
+			}
+		})
+
+		match txRes {
+			.Ok(res) => .Ok(res)
+			.Err(e) => {
+				if let .Some(ce) = *appErr {
+					return .Err(ce)
+				}
+				.Err(MapMongoError(e))
+			}
+		}
+	}
+
+	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[runtime.OutboxRecord] ! core.Error {
+		let filter = bson.D().Long("shardId", shardId).BoolVal("acked", false)
+		let sort = bson.D().Int("epoch", 1).Int("requestId", 1).Int("seq", 1)
+		let docs = try MapMongoResult[List[bson.Document]](self.client.Find(self.outboxCol, filter, sort, limit))
+		let out: List[runtime.OutboxRecord] = []
+		for d in docs {
+			out.Push(try DecodeOutboxDoc(d))
+		}
+		.Ok(out)
+	}
+
+	pub fun AckOutbox(self, ids: List[String]) -> Unit ! core.Error {
+		if ids.Len() == 0 { return .Ok(.()) }
+		let idVals: List[bson.Value] = []
+		for id in ids {
+			idVals.Push(bson.Value.Text(id))
+		}
+		let filter = bson.D().Doc("_id", bson.D().ArrayOf("$in", idVals))
+		let update = bson.D().Doc("$set", bson.D().BoolVal("acked", true))
+		_ = try MapMongoResult[I64](self.client.UpdateMany(self.outboxCol, filter, update))
+		.Ok(.())
+	}
+
+	pub fun Close(self) {
+		self.client.Close()
+	}
+
+	/// Wraps this adapter as a `runtime.Store`.
+	pub fun Store(self) -> runtime.Store {
+		let ms = self
+		runtime.Store{
+			claimEpoch: (shardId) => ms.ClaimEpoch(shardId)
+			executeTx: (intent, keys, run) => ms.ExecuteTx(intent, keys, run)
+			fetchOutbox: (shardId, limit) => ms.FetchOutbox(shardId, limit)
+			ackOutbox: (ids) => ms.AckOutbox(ids)
+			close: () => ms.Close()
+		}
+	}
+}

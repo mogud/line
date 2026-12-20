@@ -1,0 +1,8 @@
+[package]
+name = "arena"
+version = "0.1.0"
+entry = "src"
+description = "External dual-channel arena example built purely on Line public APIs."
+
+[dependencies]
+line = { path = "../.." }

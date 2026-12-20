@@ -1,0 +1,228 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestFrameRoundTripAndLimits(t: ^testing.Test) {
+	let f = Frame{ kind: "cmd.buy"; id: 9001; body: "hello\0world\r\n" }
+	let wire = match EncodeFrame(f) {
+		.Ok(w) => w
+		.Err(e) => {
+			t.Fail("EncodeFrame failed: " + e.ToString())
+			return
+		}
+	}
+	let totalLen = ReadU32BE(wire, 0)
+	t.Assert(totalLen == wire.Len() - 4, "length prefix mismatch")
+	let decoded = match DecodePayload(wire.Slice(4, wire.Len())) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("DecodePayload failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(decoded.kind == f.kind && decoded.id == f.id && decoded.body == f.body, "frame round-trip mismatch")
+
+	// Empty kind rejected
+	match EncodeFrame(Frame{ kind: ""; id: 1; body: "" }) {
+		.Ok(_) => t.Fail("empty kind should fail")
+		.Err(e) => t.Assert(e.kind == .Invalid, "expected Invalid")
+	}
+}
+
+@Test
+fun TestMailboxOrderingBoundedRetryAndDrain(t: ^testing.Test) {
+	var q = Mailbox.New(16, 4, 8)
+	let r1 = match q.Enqueue(["player:1"]) {
+		.Ok(id) => id
+		.Err(_) => {
+			t.Fail("enqueue r1 failed")
+			return
+		}
+	}
+	let r2 = match q.Enqueue(["player:1", "player:2"]) {
+		.Ok(id) => id
+		.Err(_) => {
+			t.Fail("enqueue r2 failed")
+			return
+		}
+	}
+	let r3 = match q.Enqueue(["player:2"]) {
+		.Ok(id) => id
+		.Err(_) => {
+			t.Fail("enqueue r3 failed")
+			return
+		}
+	}
+	let r4 = match q.Enqueue(["player:3"]) {
+		.Ok(id) => id
+		.Err(_) => {
+			t.Fail("enqueue r4 failed")
+			return
+		}
+	}
+
+	// Wave 1: r1 and r4 can run in parallel; r2 and r3 must wait
+	let p1 = match q.Next() {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected p1")
+			return
+		}
+	}
+	let p4 = match q.Next() {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected p4")
+			return
+		}
+	}
+	t.Assert(p1.id == r1 && p4.id == r4, "r1 and r4 should dispatch first")
+	t.Assert(q.Next() == .None, "r2 and r3 must stay blocked")
+
+	// Bounded retry: maxAttempts = 2 -> attempt 1 -> attempt 2 -> None
+	let p1Retry = match q.Retry(p1, 2) {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected retry attempt 2")
+			return
+		}
+	}
+	t.Assert(p1Retry.attempt == 2, "attempt should be 2")
+	t.Assert(q.Retry(p1Retry, 2) == .None, "retry budget must cap at maxAttempts")
+
+	// Stale permit cannot resolve
+	t.Assert(!q.Resolve(p1), "stale permit must not resolve")
+	t.Assert(q.Resolve(p1Retry), "current permit must resolve")
+
+	// Wave 2: r2 now unblocked; r3 still blocked behind r2
+	let p2 = match q.Next() {
+		.Some(p) => p
+		.None => {
+			t.Fail("expected p2")
+			return
+		}
+	}
+	t.Assert(p2.id == r2, "r2 should dispatch next")
+	t.Assert(q.Next() == .None, "r3 must wait behind r2")
+
+	// CancelQueued cancels r3 without touching running p2/p4
+	let cancelled = q.CancelQueued()
+	t.Assert(cancelled.Len() == 1 && cancelled[0] == r3, "only queued r3 should be cancelled")
+	t.Assert(q.Resolve(p2) && q.Resolve(p4) && q.Len() == 0, "queue should drain cleanly to 0")
+}
+
+@Test
+fun TestMultiEntityUnitOfWorkAndLimits(t: ^testing.Test) {
+	let k1 = EntityKey.New("player", 1)
+	let k2 = EntityKey.New("guild", 7)
+	let k3 = EntityKey.New("room", 99)
+	let snaps = [Snapshot{
+		key: k1
+		version: 3
+		data: "gold=100"
+		exists: true
+	}, Snapshot{
+		key: k2
+		version: 1
+		data: "runs=5"
+		exists: true
+	}, Snapshot{
+		key: k3
+		version: 0
+		data: ""
+		exists: false
+	}]
+	var ctx = TxContext.New(snaps)
+	t.Assert(ctx.GetRaw(k1) ?? .None == .Some("gold=100"), "k1 data mismatch")
+	t.Assert(ctx.GetRaw(k3) ?? .None == .None, "k3 should not exist yet")
+
+	// Unchanged write should not produce mutation
+	_ = ctx.PutRaw(k2, "runs=5")
+	// Changed existing + newly created entity
+	_ = ctx.PutRaw(k1, "gold=70")
+	_ = ctx.PutRaw(k3, "state=open")
+	_ = ctx.EmitPlayerEvent(2, "reward", "gold=50")
+	_ = ctx.EmitOutbox("sales", "30")
+
+	let muts = ctx.Mutations()
+	t.Assert(muts.Len() == 2, "expected 2 mutations (k1 updated, k3 created)")
+	t.Assert(muts[0].key.id == 1 && muts[0].expectedVersion == 3 && muts[0].nextVersion == 4, "k1 version bump")
+	t.Assert(muts[1].key.id == 99 && !muts[1].existed && muts[1].nextVersion == 1, "k3 create bump")
+
+	// Exceeding MAX_TX_ENTITIES rejected
+	let tooMany: List[EntityKey] = []
+	var i = 1
+	for i <= MAX_TX_ENTITIES + 1 {
+		tooMany.Push(EntityKey.New("player", i))
+		i += 1
+	}
+	match ValidateParticipants(tooMany) {
+		.Ok(_) => t.Fail("exceeding MAX_TX_ENTITIES should fail")
+		.Err(e) => t.Assert(e.kind == .Invalid && e.code == "too-many-tx-entities", "expected too-many-tx-entities")
+	}
+}
+
+struct DummyBoss {
+	hp: I64
+}
+
+@Test
+fun TestRoomEngineBindingSequenceAndSeal(t: ^testing.Test) {
+	let boss = box DummyBoss{ hp: 20 }
+	let hooks = RoomHooks{
+		onJoin: (_pid, _slot) => .Ok("hp=" + boss.hp.ToString())
+		onInput: (_pid, _seq, payload) => {
+		if payload == "hit" {
+			boss.hp -= 10
+			return .Ok(.Some("hp=" + boss.hp.ToString()))
+		}
+		.Ok(.None)
+	}
+		onTick: (_elapsed) => {
+		if boss.hp <= 0 {
+			return .Some(RoomOutcome{ roomId: 10; reason: "win"; settlementPayload: "boss-dead" })
+		}
+		.None
+	}
+		onLeave: (_pid) => {}
+	}
+	var eng = match RoomEngine.New(RoomConfig{
+		roomId: 10
+		tickMs: 50
+		maxDurationMs: 5000
+		players: [1, 2]
+	}, hooks) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("RoomEngine.New failed: " + e.ToString())
+			return
+		}
+	}
+	let bound = match eng.Bind(1) {
+		.Ok(v) => v
+		.Err(_) => {
+			t.Fail("bind 1 failed")
+			return
+		}
+	}
+	let ep1 = bound.epoch
+	t.Assert(ep1 == 1 && bound.snapshot == "hp=20", "initial bind snapshot")
+
+	// Non-positive sequence must be rejected as Invalid (not duplicate)
+	match eng.Input(1, ep1, 0, "hit") {
+		.Ok(_) => t.Fail("seq=0 must fail")
+		.Err(e) => t.Assert(e.kind == .Invalid && e.code == "sequence", "expected Invalid sequence")
+	}
+
+	// Valid hit -> duplicate ignored -> kill -> tick seals
+	t.Assert(eng.Input(1, ep1, 1, "hit") ?? .None == .Some("hp=10"), "first hit")
+	t.Assert(eng.Input(1, ep1, 1, "hit") ?? .Some("err") == .None, "duplicate seq=1 ignored")
+	t.Assert(eng.Input(1, ep1, 2, "hit") ?? .None == .Some("hp=0"), "second hit")
+	let out = eng.Step(50)
+	t.Assert(eng.IsSealed(), "room should seal on win")
+	match out {
+		.Some(o) => t.Assert(o.reason == "win" && o.settlementPayload == "boss-dead", "outcome mismatch")
+		.None => t.Fail("expected win outcome")
+	}
+}

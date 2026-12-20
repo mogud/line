@@ -1,0 +1,608 @@
+//! Concurrency-safe in-memory `runtime.Store` and `runtime.Coordinator` adapters.
+//!
+//! Designed for fast offline unit, integration, and `--race` tests with full
+//! shard epoch fencing, snapshot-isolated multi-entity CAS, idempotent receipt
+//! + player-event replay, transactional outbox, and monotonic-clock leases/TTLs.
+
+import line.core
+import line.runtime
+import std.strings
+import std.time
+
+// ---------------------------------------------------------------------------
+// MemoryStore
+// ---------------------------------------------------------------------------
+
+struct StoredReceipt {
+	receipt: core.Receipt
+	playerEvents: List[core.PlayerEvent]
+}
+
+struct StoreState {
+	epochs: Map[I64, I64]
+	entities: Map[String, core.Snapshot]
+	receipts: Map[String, StoredReceipt]
+	outbox: List[runtime.OutboxRecord]
+	nextOutboxId: I64
+	closed: Bool
+}
+
+/// Concurrency-safe in-memory implementation of `runtime.Store`.
+pub struct MemoryStore {
+	mu: Mutex[StoreState]
+}
+
+fun ReceiptKey(actorId: I64, requestId: I64) -> String {
+	actorId.ToString() + ":" + requestId.ToString()
+}
+
+fun CopyPlayerEvents(src: List[core.PlayerEvent]) -> List[core.PlayerEvent] {
+	let out: List[core.PlayerEvent] = []
+	for ev in src {
+		out.Push(ev)
+	}
+	out
+}
+
+def MemoryStore {
+	pub fun New() -> MemoryStore {
+		let state = StoreState{
+			epochs: [:]
+			entities: [:]
+			receipts: [:]
+			outbox: []
+			nextOutboxId: 0
+			closed: false
+		}
+		MemoryStore{ mu: Mutex[StoreState].New(state) }
+	}
+
+	pub fun ClaimEpoch(self, shardId: I64) -> I64 ! core.Error {
+		let res = box Result[I64, core.Error].Ok(0)
+		self.mu.With((s) => {
+			if s.closed {
+				*res = .Err(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			let next = s.epochs.GetOr(shardId, 0) + 1
+			s.epochs.Set(shardId, next)
+			*res = .Ok(next)
+		})
+		*res
+	}
+
+	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
+		let rKey = ReceiptKey(intent.actorId, intent.requestId)
+
+		// Phase 1: check fence, check receipt replay, and load entity snapshots under lock.
+		let preErr = box Option[core.Error].None
+		let replayed = box Option[runtime.TxResult].None
+		let loaded: List[core.Snapshot] = []
+		self.mu.With((s) => {
+			if s.closed {
+				*preErr = .Some(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			let curEpoch = s.epochs.GetOr(intent.shardId, 0)
+			if curEpoch != intent.epoch {
+				*preErr = .Some(core.Error.Fenced("stale-epoch", "shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString()))
+				return
+			}
+			if let .Some(sr) = s.receipts.Get(rKey) {
+				if sr.receipt.command != intent.command || sr.receipt.body != intent.body {
+					*preErr = .Some(core.Error.Invalid("id-reused", "request id reused with different command or body"))
+					return
+				}
+				*replayed = .Some(runtime.TxResult{
+					receipt: sr.receipt
+					playerEvents: CopyPlayerEvents(sr.playerEvents)
+					replayed: true
+				})
+				return
+			}
+			for k in keys {
+				let ks = k.KeyString()
+				match s.entities.Get(ks) {
+					.Some(snap) => loaded.Push(snap)
+					.None => loaded.Push(core.Snapshot{
+						key: k
+						version: 0
+						data: ""
+						exists: false
+					})
+				}
+			}
+		})
+		if let .Some(err) = *preErr {
+			return .Err(err)
+		}
+		if let .Some(r) = *replayed {
+			return .Ok(r)
+		}
+
+		// Phase 2: execute business logic outside mutex to avoid holding lock across user code.
+		let ctx = box core.TxContext.New(loaded)
+		let runRes = run(ctx)
+		if let .Err(e) = runRes {
+			if e.kind != .Rejected { return .Err(e) }
+		}
+
+		// Phase 3: atomic fence re-check, receipt re-check, snapshot CAS, and commit under lock.
+		let mutations: List[core.Mutation] = match runRes {
+			.Ok(_) => ctx.Mutations()
+			.Err(_) => []
+		}
+		let outboxEvents = ctx.outbox
+		let playerEvents = ctx.playerEvents
+
+		let commitRes = box Result[runtime.TxResult, core.Error].Err(core.Error.Internal("uninitialized", ""))
+		self.mu.With((s) => {
+			if s.closed {
+				*commitRes = .Err(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			let curEpoch = s.epochs.GetOr(intent.shardId, 0)
+			if curEpoch != intent.epoch {
+				*commitRes = .Err(core.Error.Fenced("stale-epoch", "shard epoch changed before commit"))
+				return
+			}
+			if let .Some(sr) = s.receipts.Get(rKey) {
+				if sr.receipt.command != intent.command || sr.receipt.body != intent.body {
+					*commitRes = .Err(core.Error.Invalid("id-reused", "request id reused with different command or body"))
+					return
+				}
+				*commitRes = .Ok(runtime.TxResult{
+					receipt: sr.receipt
+					playerEvents: CopyPlayerEvents(sr.playerEvents)
+					replayed: true
+				})
+				return
+			}
+
+			match runRes {
+				.Err(e) => {
+					// Business rejection: persist rejected receipt only; no entity mutations, outbox, or events.
+					let receipt = core.Receipt{
+						actorId: intent.actorId
+						requestId: intent.requestId
+						command: intent.command
+						body: intent.body
+						ok: false
+						reply: ""
+						errorCode: e.code
+					}
+					s.receipts.Set(rKey, StoredReceipt{ receipt: receipt; playerEvents: [] })
+					*commitRes = .Ok(runtime.TxResult{ receipt: receipt; playerEvents: []; replayed: false })
+				}
+				.Ok(reply) => {
+					// Verify snapshot CAS for every loaded participant entity.
+					for snap in loaded {
+						let ks = snap.key.KeyString()
+						match s.entities.Get(ks) {
+							.Some(cur) => {
+								if !snap.exists || cur.version != snap.version {
+									*commitRes = .Err(core.Error.Retryable("write-conflict", "concurrent modification on " + ks))
+									return
+								}
+							}
+							.None => {
+								if snap.exists {
+									*commitRes = .Err(core.Error.Retryable("write-conflict", "entity disappeared: " + ks))
+									return
+								}
+							}
+						}
+					}
+
+					// Apply entity mutations.
+					for m in mutations {
+						let ks = m.key.KeyString()
+						s.entities.Set(ks, core.Snapshot{
+							key: m.key
+							version: m.nextVersion
+							data: m.data
+							exists: true
+						})
+					}
+
+					// Append transactional outbox records in FIFO order.
+					for ev in outboxEvents {
+						s.nextOutboxId += 1
+						s.outbox.Push(runtime.OutboxRecord{
+							id: s.nextOutboxId.ToString()
+							shardId: intent.shardId
+							actorId: intent.actorId
+							requestId: intent.requestId
+							topic: ev.topic
+							payload: ev.payload
+						})
+					}
+
+					let eventsCopy = CopyPlayerEvents(playerEvents)
+					let receipt = core.Receipt{
+						actorId: intent.actorId
+						requestId: intent.requestId
+						command: intent.command
+						body: intent.body
+						ok: true
+						reply: reply
+						errorCode: ""
+					}
+					s.receipts.Set(rKey, StoredReceipt{ receipt: receipt; playerEvents: CopyPlayerEvents(eventsCopy) })
+					*commitRes = .Ok(runtime.TxResult{ receipt: receipt; playerEvents: eventsCopy; replayed: false })
+				}
+			}
+		})
+
+		*commitRes
+	}
+
+	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[runtime.OutboxRecord] ! core.Error {
+		let err = box Option[core.Error].None
+		let out: List[runtime.OutboxRecord] = []
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			for rec in s.outbox {
+				if rec.shardId == shardId {
+					out.Push(rec)
+					if out.Len() >= limit { break }
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(out)
+	}
+
+	pub fun AckOutbox(self, ids: List[String]) -> Unit ! core.Error {
+		let ackSet: Set[String] = Set.New()
+		for id in ids {
+			ackSet.Add(id)
+		}
+		let err = box Option[core.Error].None
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			let remaining: List[runtime.OutboxRecord] = []
+			for rec in s.outbox {
+				if !ackSet.Has(rec.id) {
+					remaining.Push(rec)
+				}
+			}
+			s.outbox = remaining
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	/// Test helper: reads the current snapshot of an entity directly.
+	pub fun InspectEntity(self, key: core.EntityKey) -> ?core.Snapshot {
+		let out = box Option[core.Snapshot].None
+		let ks = key.KeyString()
+		self.mu.With((s) => {
+			*out = s.entities.Get(ks)
+		})
+		*out
+	}
+
+	pub fun Close(self) {
+		self.mu.With((s) => {
+			s.closed = true
+		})
+	}
+
+	/// Wraps this adapter as a `runtime.Store`.
+	pub fun Store(self) -> runtime.Store {
+		let ms = self
+		runtime.Store{
+			claimEpoch: (shardId) => ms.ClaimEpoch(shardId)
+			executeTx: (intent, keys, run) => ms.ExecuteTx(intent, keys, run)
+			fetchOutbox: (shardId, limit) => ms.FetchOutbox(shardId, limit)
+			ackOutbox: (ids) => ms.AckOutbox(ids)
+			close: () => ms.Close()
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// MemoryCoordinator
+// ---------------------------------------------------------------------------
+
+struct LeaseEntry {
+	ownerId: String
+	expiresAtNanos: I64
+}
+
+struct RouteEntry {
+	route: runtime.PlayerRoute
+	expiresAtNanos: I64
+}
+
+struct TicketEntry {
+	record: runtime.TicketRecord
+	expiresAtNanos: I64
+}
+
+struct HostEntry {
+	info: runtime.SceneHostInfo
+	expiresAtNanos: I64
+}
+
+struct CoordState {
+	leases: Map[I64, LeaseEntry]
+	routes: Map[I64, RouteEntry]
+	tickets: Map[String, TicketEntry]
+	hosts: Map[String, HostEntry]
+	closed: Bool
+}
+
+/// Concurrency-safe in-memory implementation of `runtime.Coordinator`
+/// using monotonic timestamps (`std.time.NowNanos`) for all relative TTLs.
+pub struct MemoryCoordinator {
+	mu: Mutex[CoordState]
+}
+
+fun DeadlineNanos(ttlMs: I64) -> I64 {
+	time.NowNanos() + ttlMs * 1000000
+}
+
+def MemoryCoordinator {
+	pub fun New() -> MemoryCoordinator {
+		let state = CoordState{
+			leases: [:]
+			routes: [:]
+			tickets: [:]
+			hosts: [:]
+			closed: false
+		}
+		MemoryCoordinator{ mu: Mutex[CoordState].New(state) }
+	}
+
+	pub fun AcquireLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		let res = box Result[Bool, core.Error].Ok(false)
+		let now = time.NowNanos()
+		let exp = now + ttlMs * 1000000
+		self.mu.With((s) => {
+			if s.closed {
+				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(cur) = s.leases.Get(shardId) {
+				if cur.expiresAtNanos > now && cur.ownerId != ownerId {
+					*res = .Ok(false)
+					return
+				}
+			}
+			s.leases.Set(shardId, LeaseEntry{ ownerId: ownerId; expiresAtNanos: exp })
+			*res = .Ok(true)
+		})
+		*res
+	}
+
+	pub fun RenewLease(self, shardId: I64, ownerId: String, ttlMs: I64) -> Bool ! core.Error {
+		let res = box Result[Bool, core.Error].Ok(false)
+		let now = time.NowNanos()
+		let exp = now + ttlMs * 1000000
+		self.mu.With((s) => {
+			if s.closed {
+				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(cur) = s.leases.Get(shardId) {
+				if cur.expiresAtNanos > now && cur.ownerId == ownerId {
+					s.leases.Set(shardId, LeaseEntry{ ownerId: ownerId; expiresAtNanos: exp })
+					*res = .Ok(true)
+					return
+				}
+				if cur.expiresAtNanos <= now {
+					_ = s.leases.Delete(shardId)
+				}
+			}
+			*res = .Ok(false)
+		})
+		*res
+	}
+
+	pub fun ReleaseLease(self, shardId: I64, ownerId: String) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(cur) = s.leases.Get(shardId) {
+				if cur.ownerId == ownerId {
+					_ = s.leases.Delete(shardId)
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun BindRoute(self, playerId: I64, route: runtime.PlayerRoute, ttlMs: I64) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		let exp = DeadlineNanos(ttlMs)
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			s.routes.Set(playerId, RouteEntry{ route: route; expiresAtNanos: exp })
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun LookupRoute(self, playerId: I64) -> ?runtime.PlayerRoute ! core.Error {
+		let res = box Result[?runtime.PlayerRoute, core.Error].Ok(.None)
+		let now = time.NowNanos()
+		self.mu.With((s) => {
+			if s.closed {
+				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(entry) = s.routes.Get(playerId) {
+				if entry.expiresAtNanos > now {
+					*res = .Ok(.Some(entry.route))
+					return
+				}
+				_ = s.routes.Delete(playerId)
+			}
+			*res = .Ok(.None)
+		})
+		*res
+	}
+
+	pub fun DetachRoute(self, playerId: I64, sessionId: I64) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(entry) = s.routes.Get(playerId) {
+				if entry.route.sessionId == sessionId {
+					_ = s.routes.Delete(playerId)
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun IssueTicket(self, ticket: runtime.TicketRecord, ttlMs: I64) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		let exp = DeadlineNanos(ttlMs)
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			s.tickets.Set(ticket.token, TicketEntry{ record: ticket; expiresAtNanos: exp })
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun RedeemTicket(self, token: String) -> ?runtime.TicketRecord ! core.Error {
+		let res = box Result[?runtime.TicketRecord, core.Error].Ok(.None)
+		let now = time.NowNanos()
+		self.mu.With((s) => {
+			if s.closed {
+				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			if let .Some(entry) = s.tickets.Get(token) {
+				_ = s.tickets.Delete(token)
+				if entry.expiresAtNanos > now {
+					*res = .Ok(.Some(entry.record))
+					return
+				}
+			}
+			*res = .Ok(.None)
+		})
+		*res
+	}
+
+	pub fun RegisterHost(self, host: runtime.SceneHostInfo, ttlMs: I64) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		let exp = DeadlineNanos(ttlMs)
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			s.hosts.Set(host.hostId, HostEntry{ info: host; expiresAtNanos: exp })
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun ListHosts(self) -> List[runtime.SceneHostInfo] ! core.Error {
+		let err = box Option[core.Error].None
+		let out: List[runtime.SceneHostInfo] = []
+		let now = time.NowNanos()
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			let expired: List[String] = []
+			for k in s.hosts.Keys() {
+				if let .Some(entry) = s.hosts.Get(k) {
+					if entry.expiresAtNanos > now {
+						out.Push(entry.info)
+					} else {
+						expired.Push(k)
+					}
+				}
+			}
+			for k in expired {
+				_ = s.hosts.Delete(k)
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(out)
+	}
+
+	pub fun RemoveHost(self, hostId: String) -> Unit ! core.Error {
+		let err = box Option[core.Error].None
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
+				return
+			}
+			_ = s.hosts.Delete(hostId)
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(.())
+	}
+
+	pub fun Close(self) {
+		self.mu.With((s) => {
+			s.closed = true
+		})
+	}
+
+	/// Wraps this adapter as a `runtime.Coordinator`.
+	pub fun Coordinator(self) -> runtime.Coordinator {
+		let mc = self
+		runtime.Coordinator{
+			acquireLease: (shardId, ownerId, ttlMs) => mc.AcquireLease(shardId, ownerId, ttlMs)
+			renewLease: (shardId, ownerId, ttlMs) => mc.RenewLease(shardId, ownerId, ttlMs)
+			releaseLease: (shardId, ownerId) => mc.ReleaseLease(shardId, ownerId)
+			bindRoute: (playerId, route, ttlMs) => mc.BindRoute(playerId, route, ttlMs)
+			lookupRoute: (playerId) => mc.LookupRoute(playerId)
+			detachRoute: (playerId, sessionId) => mc.DetachRoute(playerId, sessionId)
+			issueTicket: (ticket, ttlMs) => mc.IssueTicket(ticket, ttlMs)
+			redeemTicket: (token) => mc.RedeemTicket(token)
+			registerHost: (host, ttlMs) => mc.RegisterHost(host, ttlMs)
+			listHosts: () => mc.ListHosts()
+			removeHost: (hostId) => mc.RemoveHost(hostId)
+			close: () => mc.Close()
+		}
+	}
+}

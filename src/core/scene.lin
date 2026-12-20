@@ -1,0 +1,175 @@
+//! Stateful in-game room engine (pure memory, protocol-agnostic).
+//!
+//! Enforces strict seat binding epochs, positive monotonic input sequences
+//! (`seq > 0`), bounded room duration, and clean sealing into `RoomOutcome`.
+
+pub struct BindResult {
+	pub epoch: I64
+	pub snapshot: String
+}
+
+pub struct RoomOutcome {
+	pub roomId: I64
+	pub reason: String
+	pub settlementPayload: String
+}
+
+pub struct RoomConfig {
+	pub roomId: I64
+	pub tickMs: I64
+	pub maxDurationMs: I64
+	pub players: List[I64]
+}
+
+/// Game-specific room callbacks plugged into `RoomEngine` (closures capture room state).
+pub struct RoomHooks {
+	pub onJoin: (I64, I64) -> String ! Error
+	pub onInput: (I64, I64, String) -> ?String ! Error
+	pub onTick: (I64) -> ?RoomOutcome
+	pub onLeave: (I64) -> Unit
+}
+
+struct Seat {
+	playerId: I64
+	slot: I64
+	bindEpoch: I64
+	ackSeq: I64
+	connected: Bool
+}
+
+pub struct RoomEngine {
+	pub roomId: I64
+	pub tickMs: I64
+	pub maxDurationMs: I64
+	elapsedMs: I64
+	sealed: Bool
+	outcome: ?RoomOutcome
+	seats: Map[I64, Seat]
+	hooks: RoomHooks
+}
+
+def RoomEngine {
+	pub fun New(cfg: RoomConfig, hooks: RoomHooks) -> RoomEngine ! Error {
+		if cfg.roomId <= 0 || cfg.tickMs < 1 || cfg.maxDurationMs < cfg.tickMs || cfg.players.Len() == 0 {
+			return .Err(Error.Invalid("room-config", "invalid room config"))
+		}
+		let seats: Map[I64, Seat] = [:]
+		var slot = 0
+		for pid in cfg.players {
+			if pid <= 0 {
+				return .Err(Error.Invalid("room-player", "player id must be positive"))
+			}
+			if let .Some(_) = seats.Get(pid) {
+				return .Err(Error.Invalid("room-player", "duplicate player in room"))
+			}
+			seats.Set(pid, Seat{
+				playerId: pid
+				slot: slot
+				bindEpoch: 0
+				ackSeq: 0
+				connected: false
+			})
+			slot += 1
+		}
+		.Ok(RoomEngine{
+			roomId: cfg.roomId
+			tickMs: cfg.tickMs
+			maxDurationMs: cfg.maxDurationMs
+			elapsedMs: 0
+			sealed: false
+			outcome: .None
+			seats: seats
+			hooks: hooks
+		})
+	}
+
+	pub fun IsSealed(self) -> Bool {
+		self.sealed
+	}
+
+	pub fun Outcome(self) -> ?RoomOutcome {
+		self.outcome
+	}
+
+	/// Binds or rebinds a player connection, returning its new `BindResult`.
+	pub fun Bind(var self, playerId: I64) -> BindResult ! Error {
+		if self.sealed {
+			return .Err(Error.Rejected("room-sealed", "room already ended"))
+		}
+		var seat = match self.seats.Get(playerId) {
+			.Some(s) => s
+			.None => return .Err(Error.Rejected("not-a-member", "player does not belong to room"))
+		}
+		seat.bindEpoch += 1
+		seat.connected = true
+		self.seats.Set(playerId, seat)
+		let snap = try self.hooks.onJoin(playerId, seat.slot)
+		.Ok(BindResult{ epoch: seat.bindEpoch; snapshot: snap })
+	}
+
+	/// Processes a player input with strict `seq > 0` and bind-epoch checks.
+	/// Returns `.Ok(.None)` for idempotent duplicate sequences (`1 <= seq <= ackSeq`).
+	pub fun Input(var self, playerId: I64, bindEpoch: I64, seq: I64, payload: String) -> ?String ! Error {
+		if self.sealed {
+			return .Err(Error.Rejected("room-sealed", "room already ended"))
+		}
+		if seq <= 0 {
+			return .Err(Error.Invalid("sequence", "input sequence must be positive"))
+		}
+		var seat = match self.seats.Get(playerId) {
+			.Some(s) => s
+			.None => return .Err(Error.Rejected("not-a-member", "player does not belong to room"))
+		}
+		if seat.bindEpoch != bindEpoch || !seat.connected {
+			return .Err(Error.Rejected("stale-binding", "connection replaced or unbound"))
+		}
+		if seq <= seat.ackSeq { return .Ok(.None) }
+		if seq != seat.ackSeq + 1 {
+			return .Err(Error.Invalid("sequence-gap", "expected seq " + (seat.ackSeq + 1).ToString()))
+		}
+		seat.ackSeq = seq
+		self.seats.Set(playerId, seat)
+		self.hooks.onInput(playerId, seq, payload)
+	}
+
+	pub fun Unbind(var self, playerId: I64, bindEpoch: I64) {
+		if let .Some(s) = self.seats.Get(playerId) {
+			if s.bindEpoch == bindEpoch && s.connected {
+				var updated = s
+				updated.connected = false
+				self.seats.Set(playerId, updated)
+				self.hooks.onLeave(playerId)
+			}
+		}
+	}
+
+	/// Advances room simulation by `deltaMs`. Seals automatically on outcome or timeout.
+	pub fun Step(var self, deltaMs: I64) -> ?RoomOutcome {
+		if self.sealed { return self.outcome }
+		if deltaMs > 0 {
+			self.elapsedMs += deltaMs
+		}
+		if let .Some(out) = self.hooks.onTick(self.elapsedMs) {
+			self.sealed = true
+			self.outcome = .Some(out)
+			return self.outcome
+		}
+		if self.elapsedMs >= self.maxDurationMs {
+			let out = RoomOutcome{ roomId: self.roomId; reason: "timeout"; settlementPayload: "" }
+			self.sealed = true
+			self.outcome = .Some(out)
+			return self.outcome
+		}
+		.None
+	}
+
+	pub fun Seal(var self, reason: String, payload: String) -> RoomOutcome {
+		if let .Some(existing) = self.outcome {
+			return existing
+		}
+		let out = RoomOutcome{ roomId: self.roomId; reason: reason; settlementPayload: payload }
+		self.sealed = true
+		self.outcome = .Some(out)
+		out
+	}
+}
