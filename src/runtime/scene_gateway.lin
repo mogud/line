@@ -16,6 +16,7 @@
 import core.atomic
 import line.core
 import line.transport
+import std.time
 
 struct GatewayLinkPool {
 	links: Map[String, transport.Link]
@@ -155,7 +156,13 @@ def SceneGateway {
 		let done = Channel[I64].New(2)
 		// Downstream pump: SceneHost stream -> Client TCP Conn.
 		_ = spawn {
+			var sentSealed = false
 			defer {
+				// Give the client socket a brief window to read a terminal "sealed"
+				// frame before closing (prevents Windows Winsock RST races on loopback).
+				if sentSealed && !(*self.stopping).Load() {
+					time.SleepMillis(50)
+				}
 				clientConn.Close()
 				_ = done.TrySend(1)
 			}
@@ -167,6 +174,9 @@ def SceneGateway {
 				let pair = SplitFirstLine(msg)
 				if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: pair.head; id: enterFrame.id; body: pair.tail }) {
 					return
+				}
+				if pair.head == "sealed" {
+					sentSealed = true
 				}
 			}
 		}
