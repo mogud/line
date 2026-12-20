@@ -35,11 +35,30 @@ jobs:
           irm https://linlang-dev.github.io/lin/install.ps1 | iex
           Add-Content -Path $env:GITHUB_PATH -Value "$HOME\.lin\bin"
 
+      - name: Fetch dependencies
+        run: lin fetch
+
       - name: Format check
         run: lin fmt --check
 
       - name: Static check
         run: lin check --deny-warnings
 
-      - name: Run tests
-        run: lin test
+      - name: Run tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LIN_BIN="$(command -v lin)"
+          "$LIN_BIN" test --no-cache
+          (cd examples/arena && "$LIN_BIN" check --deny-warnings && "$LIN_BIN" test --no-cache)
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          lin test --no-cache
+          Push-Location examples/arena
+          lin check --deny-warnings
+          lin test --no-cache
+          Pop-Location
