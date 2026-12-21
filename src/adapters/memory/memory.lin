@@ -283,6 +283,34 @@ def MemoryStore {
 		.Ok(.())
 	}
 
+	/// Reads current entity snapshots without starting a write transaction or recording receipts.
+	pub fun ReadEntities(self, keys: List[core.EntityKey]) -> List[core.Snapshot] ! core.Error {
+		let err = box Option[core.Error].None
+		let out: List[core.Snapshot] = []
+		self.mu.With((s) => {
+			if s.closed {
+				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
+				return
+			}
+			for k in keys {
+				let ks = k.KeyString()
+				match s.entities.Get(ks) {
+					.Some(snap) => out.Push(snap)
+					.None => out.Push(core.Snapshot{
+						key: k
+						version: 0
+						data: ""
+						exists: false
+					})
+				}
+			}
+		})
+		if let .Some(e) = *err {
+			return .Err(e)
+		}
+		.Ok(out)
+	}
+
 	/// Test helper: reads the current snapshot of an entity directly.
 	pub fun InspectEntity(self, key: core.EntityKey) -> ?core.Snapshot {
 		let out = box Option[core.Snapshot].None
@@ -305,6 +333,7 @@ def MemoryStore {
 		runtime.Store{
 			claimEpoch: (shardId) => ms.ClaimEpoch(shardId)
 			executeTx: (intent, keys, run) => ms.ExecuteTx(intent, keys, run)
+			readEntities: (keys) => ms.ReadEntities(keys)
 			fetchOutbox: (shardId, limit) => ms.FetchOutbox(shardId, limit)
 			ackOutbox: (ids) => ms.AckOutbox(ids)
 			close: () => ms.Close()

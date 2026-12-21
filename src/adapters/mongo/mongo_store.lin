@@ -305,6 +305,24 @@ def MongoStore {
 		MapMongoResult[Unit](self.client.Ping())
 	}
 
+	/// Returns the names of all indexes currently present on `collection`.
+	pub fun ListIndexNames(self, collection: String) -> List[String] ! core.Error {
+		let reply = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("listIndexes", collection)))
+		let names: List[String] = []
+		if let .Some(cursor) = reply.Child("cursor") {
+			if let .Some(batch) = cursor.Items("firstBatch") {
+				for item in batch {
+					if let .Object(idxDoc) = item {
+						if let .Some(name) = idxDoc.Text("name") {
+							names.Push(name)
+						}
+					}
+				}
+			}
+		}
+		.Ok(names)
+	}
+
 	/// Idempotently creates required collections and indexes, including the
 	/// FIFO consumption index on `line_outbox`.
 	pub fun EnsureIndexes(self) -> Unit ! core.Error {
@@ -480,6 +498,48 @@ def MongoStore {
 		}
 	}
 
+	/// Reads current snapshots for `keys` in a single batched `$in` query without
+	/// starting a write transaction or recording receipts.
+	pub fun ReadEntities(self, keys: List[core.EntityKey]) -> List[core.Snapshot] ! core.Error {
+		let idValues: List[bson.Value] = []
+		for k in keys {
+			idValues.Push(bson.Value.Text(k.KeyString()))
+		}
+		let filter = bson.D().Doc("_id", bson.D().ArrayOf("$in", idValues))
+		let docs = try MapMongoResult[List[bson.Document]](self.client.Find(self.entitiesCol, filter, bson.D(), keys.Len()))
+		let byId: Map[String, bson.Document] = [:]
+		for d in docs {
+			if let .Some(idStr) = d.Text("_id") {
+				byId.Set(idStr, d)
+			}
+		}
+		let out: List[core.Snapshot] = []
+		for k in keys {
+			let ks = k.KeyString()
+			match byId.Get(ks) {
+				.Some(d) => {
+					let ver = d.Number("version") ?? 0
+					let data = d.Text("data") ?? ""
+					out.Push(core.Snapshot{
+						key: k
+						version: ver
+						data: data
+						exists: true
+					})
+				}
+				.None => {
+					out.Push(core.Snapshot{
+						key: k
+						version: 0
+						data: ""
+						exists: false
+					})
+				}
+			}
+		}
+		.Ok(out)
+	}
+
 	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[runtime.OutboxRecord] ! core.Error {
 		let filter = bson.D().Long("shardId", shardId).BoolVal("acked", false)
 		let sort = bson.D().Int("epoch", 1).Int("requestId", 1).Int("seq", 1)
@@ -513,6 +573,7 @@ def MongoStore {
 		runtime.Store{
 			claimEpoch: (shardId) => ms.ClaimEpoch(shardId)
 			executeTx: (intent, keys, run) => ms.ExecuteTx(intent, keys, run)
+			readEntities: (keys) => ms.ReadEntities(keys)
 			fetchOutbox: (shardId, limit) => ms.FetchOutbox(shardId, limit)
 			ackOutbox: (ids) => ms.AckOutbox(ids)
 			close: () => ms.Close()

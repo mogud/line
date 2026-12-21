@@ -734,3 +734,57 @@ fun TestMongoAndRedisConfigAndCodecs(t: ^testing.Test) {
 	}
 	t.Assert(decHost.hostId == host.hostId && decHost.advertiseAddr == host.advertiseAddr && decHost.controlAddr == host.controlAddr && decHost.activeRooms == host.activeRooms && decHost.maxRooms == host.maxRooms && decHost.draining == host.draining, "host codec round-trip mismatch")
 }
+
+@Test
+fun TestMemoryStoreReadEntities(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let pKey = core.EntityKey.New("player", 77)
+	let gKey = core.EntityKey.New("guild", 88)
+	let intent = core.TxIntent{
+		shardId: 1
+		epoch: ep
+		actorId: 77
+		requestId: 1
+		command: "seed"
+		body: ""
+	}
+	_ = match store.ExecuteTx(intent, [pKey], (ctx) => {
+		try ctx.PutRaw(pKey, "hp=100")
+		.Ok("ok")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let snaps = match store.ReadEntities([pKey, gKey]) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("ReadEntities failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(snaps.Len() == 2, "expected 2 snapshots")
+	t.Assert(snaps[0].exists && snaps[0].version == 1 && snaps[0].data == "hp=100", "player snapshot mismatch")
+	t.Assert(!snaps[1].exists && snaps[1].version == 0 && snaps[1].data == "", "missing guild snapshot mismatch")
+
+	// Empty keys must be rejected by Store.ReadEntities participant validation.
+	match store.ReadEntities([]) {
+		.Ok(_) => t.Fail("expected empty ReadEntities to fail")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "no-participants")
+	}
+}

@@ -41,4 +41,20 @@ def LogicWorker {
 			.Ok("ok")
 		})
 	}
+
+	/// Executes a read-only query directly via `Store.ReadEntities`, bypassing
+	/// `Scheduler` mailboxes, shard epoch fencing, write transactions, and receipts.
+	pub fun ExecuteQuery(self, actorId: I64, queryName: String, payload: String) -> String ! core.Error {
+		if actorId <= 0 || queryName.Len() == 0 {
+			return .Err(core.Error.Invalid("query-args", "actorId > 0 and non-empty queryName required"))
+		}
+		let spec = match self.registry.FindQuery(queryName) {
+			.Some(s) => s
+			.None => return .Err(core.Error.Invalid("unknown-query", "unregistered query: " + queryName))
+		}
+		let keys = try self.registry.ResolveQueryKeys(queryName, actorId, payload)
+		let snaps = try self.store.ReadEntities(keys)
+		let ctx = box core.TxContext.New(snaps)
+		spec.handle(ctx, actorId, payload)
+	}
 }

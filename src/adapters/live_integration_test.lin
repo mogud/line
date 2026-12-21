@@ -1,0 +1,618 @@
+//! Env-gated real MongoDB 8.0 + Redis 7.4 integration test suite.
+//!
+//! Skips cleanly (returns early) when `LINE_LIVE_MONGO_PORT` or
+//! `LINE_LIVE_REDIS_PORT` is unset so offline unit/race CI stays fast.
+//!
+//! Run against live containers:
+//!   $env:LINE_LIVE_MONGO_HOST="127.0.0.1"
+//!   $env:LINE_LIVE_MONGO_PORT="27019"
+//!   $env:LINE_LIVE_REDIS_HOST="127.0.0.1"
+//!   $env:LINE_LIVE_REDIS_PORT="6389"
+//!   lin test -v --no-cache ./src/adapters
+
+@file:When(BuildTarget.IS_TEST)
+
+import line.adapters.mongo as mongo_adapter
+import line.adapters.redis as redis_adapter
+import line.core
+import line.runtime
+import line.transport
+import std.os
+import std.strings
+import std.testing
+import std.time
+
+fun LiveEnvPort(key: String) -> ?I64 {
+	match os.LookupEnv(key) {
+		.Some(v) => {
+			if v.Len() == 0 { return .None }
+			I64.Parse(v)
+		}
+		.None => .None
+	}
+}
+
+fun LiveEnvHost(key: String) -> String {
+	match os.LookupEnv(key) {
+		.Some(v) => if v.Len() > 0 { v } else { "127.0.0.1" }
+		.None => "127.0.0.1"
+	}
+}
+
+fun HasString(list: List[String], target: String) -> Bool {
+	for item in list {
+		if item == target { return true }
+	}
+	false
+}
+
+fun OpenLiveMongo(t: ^testing.Test, dbName: String) -> ?mongo_adapter.MongoStore {
+	let port = match LiveEnvPort("LINE_LIVE_MONGO_PORT") {
+		.Some(p) => p
+		.None => return .None
+	}
+	var cfg = mongo_adapter.Config.Default()
+	cfg.host = LiveEnvHost("LINE_LIVE_MONGO_HOST")
+	cfg.port = port
+	cfg.database = dbName
+	cfg.receiptTtlSeconds = 3600
+	match mongo_adapter.MongoStore.Open(cfg) {
+		.Ok(ms) => .Some(ms)
+		.Err(e) => {
+			t.Fail("OpenLiveMongo failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun OpenLiveRedis(t: ^testing.Test, prefix: String) -> ?redis_adapter.RedisCoordinator {
+	let port = match LiveEnvPort("LINE_LIVE_REDIS_PORT") {
+		.Some(p) => p
+		.None => return .None
+	}
+	var cfg = redis_adapter.Config.Default()
+	cfg.host = LiveEnvHost("LINE_LIVE_REDIS_HOST")
+	cfg.port = port
+	cfg.keyPrefix = prefix
+	match redis_adapter.RedisCoordinator.Open(cfg) {
+		.Ok(rc) => .Some(rc)
+		.Err(e) => {
+			t.Fail("OpenLiveRedis failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+@Test
+fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
+	if let .None = LiveEnvPort("LINE_LIVE_MONGO_PORT") {
+		return
+	}
+	let suffix = (time.NowNanos() % 100000000).ToString()
+	let ms = match OpenLiveMongo(t, "line_live_m_" + suffix) {
+		.Some(s) => s
+		.None => return
+	}
+	let store = ms.Store()
+	defer {
+		store.Close()
+	}
+
+	// 1. Ping & EnsureIndexes (including idx_receipt_ttl).
+	if let .Err(e) = ms.Ping() {
+		t.Fail("mongo Ping failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = ms.EnsureIndexes() {
+		t.Fail("mongo EnsureIndexes failed: " + e.ToString())
+		return
+	}
+	let receiptIdxs = match ms.ListIndexNames("line_receipts") {
+		.Ok(names) => names
+		.Err(e) => {
+			t.Fail("ListIndexNames(line_receipts) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(HasString(receiptIdxs, "idx_receipt_actor_req"), "missing idx_receipt_actor_req")
+	t.Assert(HasString(receiptIdxs, "idx_receipt_ttl"), "missing idx_receipt_ttl")
+
+	let outboxIdxs = match ms.ListIndexNames("line_outbox") {
+		.Ok(names) => names
+		.Err(e) => {
+			t.Fail("ListIndexNames(line_outbox) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(HasString(outboxIdxs, "idx_outbox_shard_acked_fifo"), "missing idx_outbox_shard_acked_fifo")
+
+	// 2. ClaimEpoch & stale epoch fencing.
+	let ep1 = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("ClaimEpoch 1 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ep1 == 1, "expected ep1 == 1")
+	let ep2 = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail("ClaimEpoch 2 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(ep2 == 2, "expected ep2 == 2")
+
+	let pKey = core.EntityKey.New("player", 10)
+	let gKey = core.EntityKey.New("guild", 20)
+	let mKey = core.EntityKey.New("match", 30)
+	let staleIntent = core.TxIntent{
+		shardId: 1
+		epoch: ep1
+		actorId: 10
+		requestId: 1
+		command: "ping"
+		body: ""
+	}
+	match store.ExecuteTx(staleIntent, [pKey], (_ctx) => .Ok("pong")) {
+		.Ok(_) => t.Fail("expected stale epoch to be fenced")
+		.Err(e) => ExpectErrKind(t, e, .Fenced, "stale-epoch")
+	}
+
+	// 3. 3-entity ExecuteTx commit + PlayerEvent + Outbox.
+	let intent = core.TxIntent{
+		shardId: 1
+		epoch: ep2
+		actorId: 10
+		requestId: 1001
+		command: "buy_pass"
+		body: "tier=gold"
+	}
+	let execCount = box 0
+	let res1 = match store.ExecuteTx(intent, [pKey, gKey, mKey], (ctx) => {
+		*execCount += 1
+		try ctx.PutRaw(pKey, "gold=90")
+		try ctx.PutRaw(gKey, "treasury=10")
+		try ctx.PutRaw(mKey, "slots=1")
+		try ctx.EmitPlayerEvent(11, "gift_notify", "from=10")
+		try ctx.EmitOutbox("billing", "player=10;amount=10")
+		.Ok("bought")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("3-entity ExecuteTx failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!res1.replayed && res1.receipt.ok && res1.receipt.reply == "bought", "tx1 commit mismatch")
+	t.Assert(res1.playerEvents.Len() == 1 && res1.playerEvents[0].targetPlayerId == 11, "tx1 playerEvents mismatch")
+	t.Assert(*execCount == 1, "execCount should be 1")
+
+	// 4. Idempotent receipt replay (replayed=true, playerEvents preserved, run NOT called).
+	let res2 = match store.ExecuteTx(intent, [pKey, gKey, mKey], (_ctx) => {
+		*execCount += 1
+		.Ok("must-not-run")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("replay failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(res2.replayed && res2.receipt.ok && res2.receipt.reply == "bought", "replay mismatch")
+	t.Assert(res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10", "replayed playerEvents mismatch")
+	t.Assert(*execCount == 1, "replay must not invoke run")
+
+	// 5. id-reused detection.
+	var badIntent = intent
+	badIntent.body = "tier=platinum"
+	match store.ExecuteTx(badIntent, [pKey], (_ctx) => .Ok("nope")) {
+		.Ok(_) => t.Fail("expected id-reused error")
+		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
+	}
+
+	// 6. .Rejected rolls back mutations/outbox/events and commits rejected receipt.
+	let rejIntent = core.TxIntent{
+		shardId: 1
+		epoch: ep2
+		actorId: 10
+		requestId: 1002
+		command: "spend"
+		body: "999"
+	}
+	let rejRes = match store.ExecuteTx(rejIntent, [pKey, gKey], (ctx) => {
+		try ctx.PutRaw(pKey, "gold=-909")
+		try ctx.PutRaw(gKey, "treasury=999")
+		try ctx.EmitPlayerEvent(10, "nope", "x")
+		try ctx.EmitOutbox("billing", "must-not-commit")
+		.Err(core.Error.Rejected("insufficient-gold", "not enough gold"))
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("rejected tx failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!rejRes.replayed && !rejRes.receipt.ok && rejRes.receipt.errorCode == "insufficient-gold", "rejected receipt mismatch")
+
+	// 7. ReadEntities verifies rolled-back state + existing/missing ordering.
+	let missingKey = core.EntityKey.New("player", 99999)
+	let snaps = match store.ReadEntities([pKey, gKey, missingKey]) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("ReadEntities failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(snaps.Len() == 3, "expected 3 snapshots")
+	t.Assert(snaps[0].exists && snaps[0].version == 1 && snaps[0].data == "gold=90", "player snapshot mismatch after rollback")
+	t.Assert(snaps[1].exists && snaps[1].version == 1 && snaps[1].data == "treasury=10", "guild snapshot mismatch after rollback")
+	t.Assert(!snaps[2].exists && snaps[2].version == 0 && snaps[2].data == "", "missing entity snapshot mismatch")
+
+	// 8. FetchOutbox / AckOutbox.
+	let outbox = match store.FetchOutbox(1, 10) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("FetchOutbox failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(outbox.Len() == 1 && outbox[0].topic == "billing" && outbox[0].payload == "player=10;amount=10", "outbox content mismatch")
+	if let .Err(e) = store.AckOutbox([outbox[0].id]) {
+		t.Fail("AckOutbox failed: " + e.ToString())
+		return
+	}
+	let afterAck = match store.FetchOutbox(1, 10) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail("FetchOutbox after ack failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(afterAck.Len() == 0, "expected 0 unacked outbox records")
+}
+
+@Test
+fun TestLiveRedisCoordinatorFullContract(t: ^testing.Test) {
+	if let .None = LiveEnvPort("LINE_LIVE_REDIS_PORT") {
+		return
+	}
+	let suffix = (time.NowNanos() % 100000000).ToString()
+	let rc = match OpenLiveRedis(t, "line_live_r_" + suffix) {
+		.Some(c) => c
+		.None => return
+	}
+	let coord = rc.Coordinator()
+	defer {
+		coord.Close()
+	}
+
+	// 1. Leases: acquire, idempotent re-acquire, contention, renew, release.
+	let okA = match coord.AcquireLease(1, "node-a", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("AcquireLease A failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(okA, "node-a should acquire lease")
+
+	let okSame = match coord.AcquireLease(1, "node-a", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okSame, "node-a idempotent re-acquire should succeed")
+
+	let okB = match coord.AcquireLease(1, "node-b", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!okB, "node-b contention should fail")
+
+	let renB = match coord.RenewLease(1, "node-b", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!renB, "node-b renew must fail")
+
+	let renA = match coord.RenewLease(1, "node-a", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(renA, "node-a renew should succeed")
+
+	// Non-owner release is a no-op.
+	if let .Err(e) = coord.ReleaseLease(1, "node-b") {
+		t.Fail(e.ToString())
+		return
+	}
+	let stillBlocked = match coord.AcquireLease(1, "node-b", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!stillBlocked, "non-owner release must not drop lease")
+
+	// Owner release allows takeover.
+	if let .Err(e) = coord.ReleaseLease(1, "node-a") {
+		t.Fail(e.ToString())
+		return
+	}
+	let okTakeover = match coord.AcquireLease(1, "node-b", 3000) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(okTakeover, "node-b takeover should succeed")
+	_ = coord.ReleaseLease(1, "node-b")
+
+	// 2. Routes: BindRoute, LookupRoute, DetachRoute (wrong sessionId no-op).
+	let route = runtime.PlayerRoute{
+		playerId: 77
+		shardId: 1
+		sessionId: 500
+		gatewayAddr: "gw-1:7000"
+	}
+	if let .Err(e) = coord.BindRoute(77, route, 5000) {
+		t.Fail(e.ToString())
+		return
+	}
+	match coord.LookupRoute(77) {
+		.Ok(.Some(r)) => t.Assert(r.sessionId == 500 && r.gatewayAddr == "gw-1:7000", "route lookup mismatch")
+		.Ok(.None) => t.Fail("expected route")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	if let .Err(e) = coord.DetachRoute(77, 499) {
+		t.Fail(e.ToString())
+		return
+	}
+	match coord.LookupRoute(77) {
+		.Ok(.Some(r)) => t.Assert(r.sessionId == 500, "wrong sessionId detach must be no-op")
+		.Ok(.None) => t.Fail("wrong sessionId detached active route")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	if let .Err(e) = coord.DetachRoute(77, 500) {
+		t.Fail(e.ToString())
+		return
+	}
+	match coord.LookupRoute(77) {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("expected route detached")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 3. Single-use ticket: IssueTicket + RedeemTicket.
+	let ticket = runtime.TicketRecord{
+		token: "live-tok-1"
+		kind: "scene"
+		playerId: 77
+		targetId: 888
+		targetAddr: "scene-1:7200"
+		meta: "slot=2"
+	}
+	if let .Err(e) = coord.IssueTicket(ticket, 5000) {
+		t.Fail(e.ToString())
+		return
+	}
+	match coord.RedeemTicket("live-tok-1") {
+		.Ok(.Some(rec)) => t.Assert(rec.playerId == 77 && rec.targetId == 888 && rec.meta == "slot=2", "redeem mismatch")
+		.Ok(.None) => t.Fail("expected ticket")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match coord.RedeemTicket("live-tok-1") {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("ticket must be single-use")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 4. SceneHost registry: RegisterHost / ListHosts / RemoveHost.
+	let h1 = runtime.SceneHostInfo{
+		hostId: "live-host-1"
+		advertiseAddr: "10.0.0.1:7200"
+		controlAddr: "10.0.0.1:7201"
+		activeRooms: 2
+		maxRooms: 64
+		draining: false
+	}
+	if let .Err(e) = coord.RegisterHost(h1, 5000) {
+		t.Fail(e.ToString())
+		return
+	}
+	let hosts1 = match coord.ListHosts() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(hosts1.Len() == 1 && hosts1[0].hostId == "live-host-1" && hosts1[0].activeRooms == 2, "ListHosts mismatch")
+	if let .Err(e) = coord.RemoveHost("live-host-1") {
+		t.Fail(e.ToString())
+		return
+	}
+	let hosts2 = match coord.ListHosts() {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(hosts2.Len() == 0, "expected 0 hosts after RemoveHost")
+}
+
+@Test
+fun TestLiveEndToEndSchedulerWorkerGateway(t: ^testing.Test) {
+	if let .None = LiveEnvPort("LINE_LIVE_MONGO_PORT") {
+		return
+	}
+	if let .None = LiveEnvPort("LINE_LIVE_REDIS_PORT") {
+		return
+	}
+
+	let suffix = (time.NowNanos() % 100000000).ToString()
+	let ms = match OpenLiveMongo(t, "line_live_e2e_" + suffix) {
+		.Some(s) => s
+		.None => return
+	}
+	let rc = match OpenLiveRedis(t, "line_live_e2e_" + suffix) {
+		.Some(c) => c
+		.None => {
+			ms.Close()
+			return
+		}
+	}
+	let store = ms.Store()
+	let coord = rc.Coordinator()
+	defer {
+		store.Close()
+		coord.Close()
+	}
+
+	if let .Err(e) = ms.EnsureIndexes() {
+		t.Fail("EnsureIndexes failed: " + e.ToString())
+		return
+	}
+
+	// Register write command + read-only query.
+	var reg = core.LogicRegistry.New()
+	if let .Err(e) = reg.RegisterCommand(core.CommandSpec{
+		name: "set_bio"
+		participants: (actorId, _payload) => .Ok([core.EntityKey.New("player", actorId)])
+		handle: (ctx, actorId, payload) => {
+			try ctx.PutRaw(core.EntityKey.New("player", actorId), payload)
+			.Ok("saved:" + payload)
+		}
+	}) {
+		t.Fail("RegisterCommand failed: " + e.ToString())
+		return
+	}
+	if let .Err(e) = reg.RegisterQuery(core.QuerySpec{
+		name: "get_bio"
+		participants: (actorId, _payload) => .Ok([core.EntityKey.New("player", actorId)])
+		handle: (ctx, actorId, _payload) => {
+			let v = match try ctx.GetRaw(core.EntityKey.New("player", actorId)) {
+				.Some(s) => s
+				.None => ""
+			}
+			.Ok("bio:" + v)
+		}
+	}) {
+		t.Fail("RegisterQuery failed: " + e.ToString())
+		return
+	}
+
+	let worker = runtime.LogicWorker.New(reg, store)
+	var sCfg = runtime.SchedulerConfig.Default()
+	sCfg.shardId = 1
+	sCfg.nodeId = "live-sched-" + suffix
+	let sched = match runtime.Scheduler.New(sCfg, coord, store, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Scheduler.New failed: " + e.ToString())
+			return
+		}
+	}
+	if let .Err(e) = sched.Start() {
+		t.Fail("Scheduler.Start failed: " + e.ToString())
+		return
+	}
+
+	var gwCfg = runtime.GatewayConfig.Default(0)
+	gwCfg.net.bindHost = "127.0.0.1"
+	gwCfg.net.bindPort = 0
+	let gw = match runtime.LogicGateway.StartLocalWithWorker(gwCfg, coord, sched, worker) {
+		.Ok(g) => g
+		.Err(e) => {
+			sched.Drain("test-done")
+			t.Fail("LogicGateway.StartLocalWithWorker failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		gw.Drain()
+		sched.Drain("test-done")
+	}
+
+	// Issue single-use login ticket in real Redis.
+	if let .Err(e) = coord.IssueTicket(runtime.TicketRecord{
+		token: "live-login-tok"
+		kind: "logic"
+		playerId: 42
+		targetId: 1
+		targetAddr: ""
+		meta: ""
+	}, 5000) {
+		t.Fail("IssueTicket failed: " + e.ToString())
+		return
+	}
+
+	let conn = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("Conn.Dial failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		conn.Close()
+	}
+
+	// 1. Login via real Redis single-use ticket.
+	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "login"; id: 42; body: "live-login-tok" }) {
+		t.Fail("write login failed: " + e.ToString())
+		return
+	}
+	let loginReply = match conn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read login reply failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(loginReply.kind == "ok" && loginReply.body == "logged-in", "login failed: " + loginReply.body)
+
+	// 2. Write command through Scheduler -> LogicWorker -> real MongoDB 8.0.
+	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "cmd"; id: 101; body: "set_bio\nhello-mongo-redis" }) {
+		t.Fail("write cmd failed: " + e.ToString())
+		return
+	}
+	let cmdReply = match conn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read cmd reply failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(cmdReply.kind == "ok" && cmdReply.id == 101 && cmdReply.body == "saved:hello-mongo-redis", "cmd reply mismatch: " + cmdReply.body)
+
+	// 3. Read-only query bypassing Scheduler directly via LogicWorker -> real MongoDB ReadEntities.
+	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "query"; id: 102; body: "get_bio\n" }) {
+		t.Fail("write query failed: " + e.ToString())
+		return
+	}
+	let queryReply = match conn.ReadFrame() {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("read query reply failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(queryReply.kind == "ok" && queryReply.id == 102 && queryReply.body == "bio:hello-mongo-redis", "query reply mismatch: " + queryReply.body)
+}

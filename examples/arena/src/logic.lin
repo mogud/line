@@ -14,6 +14,7 @@ pub const CMD_START_MATCH: String = "start_match"
 pub const CMD_SETTLE_MATCH: String = "settle_match"
 
 pub const EVT_GRANT_REWARD: String = "grant_reward"
+pub const QRY_GET_PROFILE: String = "get_profile"
 
 // --- Request Payload Encoders (for clients / tests) ---
 
@@ -39,6 +40,10 @@ pub fun EncodeStartMatchReq(matchId: I64, guildId: I64, players: List[I64], rewa
 
 pub fun EncodeGrantRewardEvent(matchId: I64, gold: I64) -> String {
 	json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(gold) }]).Stringify()
+}
+
+pub fun EncodeGetProfileReq(guildId: I64) -> String {
+	json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }]).Stringify()
 }
 
 /// Registers all Arena commands and serial player events onto a `core.LogicRegistry`.
@@ -312,6 +317,29 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 			try ctx.Save(playerCodec, targetPlayerId, player)
 			try ctx.EmitOutbox("arena.reward_granted", json.JsonValue.Obj([json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(targetPlayerId) }, json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(matchId) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(gold) }]).Stringify())
 			.Ok(.())
+		}
+	})
+
+	// 8. get_profile: read-only query reading Player + Guild without mutating state (bypasses Scheduler).
+	try reg.RegisterQuery(core.QuerySpec{
+		name: QRY_GET_PROFILE
+		participants: (actorId, payload) => {
+			let obj = try ParseJsonObject(payload)
+			let guildId = try ReqInt(obj, "guildId")
+			.Ok([core.EntityKey.New(KIND_PLAYER, actorId), core.EntityKey.New(KIND_GUILD, guildId)])
+		}
+		handle: (ctx, actorId, payload) => {
+			let obj = try ParseJsonObject(payload)
+			let guildId = try ReqInt(obj, "guildId")
+			let player = match try ctx.Load(playerCodec, actorId) {
+				.Some(p) => p
+				.None => return .Err(core.Error.Rejected("player-not-found", "player does not exist"))
+			}
+			let guild = match try ctx.Load(guildCodec, guildId) {
+				.Some(g) => g
+				.None => return .Err(core.Error.Rejected("guild-not-found", "guild does not exist"))
+			}
+			.Ok(json.JsonValue.Obj([json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(player.id) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(player.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(player.tickets) }, json.JsonEntry{ key: "wins"; val: box json.JsonValue.Int(player.wins) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guild.id) }, json.JsonEntry{ key: "guildName"; val: box json.JsonValue.Str(guild.name) }, json.JsonEntry{ key: "guildTreasury"; val: box json.JsonValue.Int(guild.treasury) }, json.JsonEntry{ key: "bossKills"; val: box json.JsonValue.Int(guild.bossKills) }]).Stringify())
 		}
 	})
 

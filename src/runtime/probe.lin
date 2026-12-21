@@ -1,0 +1,163 @@
+//! Minimal Kubernetes HTTP/1.1 health & readiness probe server.
+//!
+//! Serves:
+//! - `GET /healthz` -> `200 OK` if `health.IsLive()`, `503 Service Unavailable` otherwise
+//! - `GET /readyz`  -> `200 OK` if `health.IsReady()`, `503 Service Unavailable` otherwise
+//! - any other path -> `404 Not Found`
+
+@file:When(BuildTarget.HAS_NET)
+
+import core.atomic
+import line.core
+import std.net
+import std.strings
+import std.sync
+
+/// Lightweight HTTP/1.1 probe listener for K8s liveness and readiness checks.
+pub struct ProbeServer {
+	listener: net.TcpListener
+	closeMu: Mutex[?net.TcpListener]
+	port: I64
+	health: HealthState
+	stopping: ^atomic.Bool
+	listenerClosed: ^atomic.Bool
+	acceptDone: Channel[I64]
+	wg: sync.WaitGroup
+}
+
+fun FormatProbeResponse(status: String, body: String) -> String {
+	"HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+}
+
+fun ParseRequestTarget(req: String) -> String {
+	let lineEnd = req.IndexOf("\r\n")
+	let firstLine = if lineEnd >= 0 { req.Slice(0, lineEnd) } else { req }
+	let sp1 = firstLine.IndexOf(" ")
+	if sp1 < 0 { return "" }
+	let afterMethod = firstLine.Slice(sp1 + 1, firstLine.Len())
+	let sp2 = afterMethod.IndexOf(" ")
+	let rawTarget = if sp2 >= 0 { afterMethod.Slice(0, sp2) } else { afterMethod }
+	let q = rawTarget.IndexOf("?")
+	if q >= 0 {
+		rawTarget.Slice(0, q)
+	} else {
+		rawTarget
+	}
+}
+
+def ProbeServer {
+	/// Binds `host:port` (pass `port = 0` for an ephemeral port) and starts serving
+	/// `/healthz` and `/readyz` in a background coroutine.
+	pub fun Start(host: String, port: I64, health: HealthState) -> ProbeServer ! core.Error {
+		if port < 0 || port > 65535 {
+			return .Err(core.Error.Invalid("probe-port", "port must be 0..65535"))
+		}
+		let bindHost = if host.Len() == 0 || host == "0.0.0.0" {
+			"0.0.0.0"
+		} else {
+			match net.ResolveHost(host) {
+				.Ok(addr) => addr
+				.Err(e) => return .Err(core.Error.Invalid("probe-host", "resolve host failed: " + e))
+			}
+		}
+		let listener = match net.TcpListener.Listen(bindHost, port) {
+			.Ok(l) => l
+			.Err(e) => return .Err(core.Error.Retryable("probe-listen", "tcp listen failed: " + e))
+		}
+		let actualPort = listener.Port()
+		let srv = ProbeServer{
+			listener: listener
+			closeMu: Mutex[?net.TcpListener].New(.Some(listener))
+			port: actualPort
+			health: health
+			stopping: box atomic.Bool.New(false)
+			listenerClosed: box atomic.Bool.New(false)
+			acceptDone: Channel[I64].New(1)
+			wg: sync.WaitGroup.New()
+		}
+		_ = spawn { srv.acceptLoop() }
+		.Ok(srv)
+	}
+
+	pub fun Port(self) -> I64 {
+		self.port
+	}
+
+	fun acceptLoop(self) {
+		defer {
+			var done = self.acceptDone
+			done.Close()
+		}
+		for !(*self.stopping).Load() {
+			match self.listener.Accept() {
+				.Ok(stream) => {
+					if (*self.stopping).Load() {
+						var s = stream
+						s.Close()
+						return
+					}
+					self.wg.Add(1)
+					_ = spawn {
+						defer {
+							self.wg.Done()
+						}
+						self.handleConn(stream)
+					}
+				}
+				.Err(_) => {
+					if (*self.stopping).Load() { return }
+				}
+			}
+		}
+	}
+
+	fun handleConn(self, rawStream: net.TcpStream) {
+		var s = rawStream
+		defer {
+			s.Close()
+		}
+		s.SetReadTimeoutMs(2000)
+		s.SetWriteTimeoutMs(2000)
+		let req = match s.Recv(2048) {
+			.Ok(data) => data
+			.Err(_) => return
+		}
+		if req.Len() == 0 { return }
+		let target = ParseRequestTarget(req)
+		let resp = if target == "/healthz" {
+			if self.health.IsLive() {
+				FormatProbeResponse("200 OK", "ok\n")
+			} else {
+				FormatProbeResponse("503 Service Unavailable", "unhealthy\n")
+			}
+		} else if target == "/readyz" {
+			if self.health.IsReady() {
+				FormatProbeResponse("200 OK", "ready\n")
+			} else {
+				FormatProbeResponse("503 Service Unavailable", "not ready\n")
+			}
+		} else {
+			FormatProbeResponse("404 Not Found", "not found\n")
+		}
+		_ = s.Send(resp)
+	}
+
+	/// Stops accepting new probe requests, closes the listener, and waits for handlers.
+	pub fun Close(self) {
+		(*self.stopping).Store(true)
+		if (*self.listenerClosed).CompareExchange(false, true) {
+			self.closeMu.With((slot) => {
+				match *slot {
+					.Some(l) => {
+						var raw = l
+						raw.Close()
+					}
+					.None => {}
+				}
+			})
+			self.closeMu.Set(.None)
+		}
+		_ = <-self.acceptDone
+		self.wg.Wait()
+	}
+}

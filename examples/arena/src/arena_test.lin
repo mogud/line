@@ -11,6 +11,7 @@ import line.core
 import line.runtime
 import line.transport
 import std.json
+import std.net
 import std.testing
 import std.time
 
@@ -22,6 +23,36 @@ fun SendLogicLogin(conn: transport.Conn, playerId: I64) -> core.Frame ! core.Err
 fun SendLogicCmd(conn: transport.Conn, reqId: I64, cmd: String, payload: String) -> core.Frame ! core.Error {
 	try conn.WriteFrame(core.Frame{ kind: "cmd"; id: reqId; body: cmd + "\n" + payload })
 	conn.ReadFrame()
+}
+
+fun SendLogicQuery(conn: transport.Conn, reqId: I64, queryName: String, payload: String) -> core.Frame ! core.Error {
+	try conn.WriteFrame(core.Frame{ kind: "query"; id: reqId; body: queryName + "\n" + payload })
+	conn.ReadFrame()
+}
+
+fun HttpGetProbe(port: I64, path: String) -> String ! core.Error {
+	let ip = match net.ResolveHost("127.0.0.1") {
+		.Ok(a) => a
+		.Err(e) => return .Err(core.Error.Internal("resolve", e))
+	}
+	var s = match net.TcpStream.Connect(ip, port) {
+		.Ok(c) => c
+		.Err(e) => return .Err(core.Error.Internal("connect", e))
+	}
+	defer {
+		s.Close()
+	}
+	s.SetReadTimeoutMs(2000)
+	s.SetWriteTimeoutMs(2000)
+	let req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	match s.Send(req) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(core.Error.Internal("send", e))
+	}
+	match s.Recv(1024) {
+		.Ok(resp) => .Ok(resp)
+		.Err(e) => .Err(core.Error.Internal("recv", e))
+	}
 }
 
 fun EncodeRoomMeta(guildId: I64, bossHp: I64, rewardGold: I64) -> String {
@@ -215,10 +246,29 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		sched.Drain("test-done")
 	}
 
+	let probe = match runtime.ProbeServer.Start("127.0.0.1", 0, sched.health) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ProbeServer.Start: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		probe.Close()
+	}
+	match HttpGetProbe(probe.Port(), "/healthz") {
+		.Ok(resp) => t.Assert(resp.Contains("200 OK"), "expected /healthz 200 OK while ready, got: " + resp)
+		.Err(e) => t.Fail("GET /healthz failed: " + e.ToString())
+	}
+	match HttpGetProbe(probe.Port(), "/readyz") {
+		.Ok(resp) => t.Assert(resp.Contains("200 OK"), "expected /readyz 200 OK while ready, got: " + resp)
+		.Err(e) => t.Fail("GET /readyz failed: " + e.ToString())
+	}
+
 	var lgCfg = runtime.GatewayConfig.Default(0)
 	lgCfg.net.bindHost = "127.0.0.1"
 	lgCfg.net.bindPort = 0
-	let logicGw = match runtime.LogicGateway.StartLocal(lgCfg, coord, sched) {
+	let logicGw = match runtime.LogicGateway.StartLocalWithWorker(lgCfg, coord, sched, worker) {
 		.Ok(g) => g
 		.Err(e) => {
 			t.Fail("LogicGateway.StartLocal: " + e.ToString())
@@ -355,6 +405,15 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 
+	// Read-only `query` frame (`get_profile`) bypasses Scheduler directly via LogicWorker.
+	match SendLogicQuery(p1Logic, 50, QRY_GET_PROFILE, EncodeGetProfileReq(10)) {
+		.Ok(f) => {
+			t.Assert(f.kind == "ok" && f.id == 50, "get_profile query failed: " + f.kind + " " + f.body)
+			t.Assert(f.body.Contains("\"gold\":350") && f.body.Contains("\"tickets\":1") && f.body.Contains("\"guildName\":\"IronVanguard\"") && f.body.Contains("\"guildTreasury\":30"), "get_profile mismatch: " + f.body)
+		}
+		.Err(e) => t.Fail("get_profile err: " + e.ToString())
+	}
+
 	// 4. Prepare & Activate scene room via ScenePlacement -> SceneHost.
 	let roomMeta = EncodeRoomMeta(10, 100, DEFAULT_MATCH_REWARD)
 	_ = match placement.PrepareRoom(501, [101, 102], roomMeta) {
@@ -460,21 +519,54 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.None => t.Fail("concurrent logic channel closed")
 	}
 
-	// 7. Fatal blow kills boss -> Room seals -> Settlement delivered serially -> rewards persisted!
-	match p1Scene.WriteFrame(core.Frame{ kind: "in"; id: 2; body: EncodeAttackInput(30) }) {
+	// 7. Reissue scene ticket mid-fight to reconnect p2 on a fresh scene connection, then finish killing boss!
+	let tok2Reconnect = match placement.ReissueTicket(501, 102, activated.advertiseAddr) {
+		.Ok(tok) => tok
+		.Err(e) => {
+			t.Fail("ReissueTicket: " + e.ToString())
+			return
+		}
+	}
+	let p2Scene2 = match transport.Conn.Dial("127.0.0.1", sceneGw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail("p2 reconnect dial scene: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		p2Scene2.Close()
+	}
+	match p2Scene2.WriteFrame(core.Frame{
+		kind: "enter"
+		id: 501
+		body: activated.advertiseAddr + "\n102\n" + tok2Reconnect
+	}) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
-	match p1Scene.ReadFrame() {
+	match p2Scene2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "bound" && f.body.StartsWith("2\n") && f.body.Contains("\"bossHp\":25"), "p2 reconnect bound failed: " + f.kind + " " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	p2Scene.Close()
+	time.SleepMillis(30)
+
+	// Reconnected p2 delivers fatal blow -> Room seals -> Settlement delivered serially -> rewards persisted!
+	match p2Scene2.WriteFrame(core.Frame{ kind: "in"; id: 2; body: EncodeAttackInput(30) }) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p2Scene2.ReadFrame() {
 		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":0"), "fatal hit state mismatch: " + f.body)
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match p2Scene2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p2 reconnect sealed frame mismatch: " + f.kind + " " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p1Scene.ReadFrame() {
 		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p1 sealed frame mismatch: " + f.kind + " " + f.body)
-		.Err(e) => t.Fail(e.ToString())
-	}
-	match p2Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p2 sealed frame mismatch: " + f.kind + " " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -541,5 +633,16 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 	match store.FetchOutbox(1, 32) {
 		.Ok(recs) => t.Assert(recs.Len() >= 5, "expected at least 5 outbox records (2 buys, 1 start, 1 settle, 2 rewards)")
 		.Err(e) => t.Fail("FetchOutbox: " + e.ToString())
+	}
+
+	// Drain scheduler and verify ProbeServer flips /readyz -> 503 while /healthz remains 200.
+	sched.Drain("probe-check")
+	match HttpGetProbe(probe.Port(), "/readyz") {
+		.Ok(resp) => t.Assert(resp.Contains("503 Service Unavailable"), "expected /readyz 503 after drain, got: " + resp)
+		.Err(e) => t.Fail("GET /readyz after drain failed: " + e.ToString())
+	}
+	match HttpGetProbe(probe.Port(), "/healthz") {
+		.Ok(resp) => t.Assert(resp.Contains("200 OK"), "expected /healthz 200 OK while draining, got: " + resp)
+		.Err(e) => t.Fail("GET /healthz after drain failed: " + e.ToString())
 	}
 }

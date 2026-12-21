@@ -1,0 +1,171 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" role="img" aria-labelledby="archTitle archDesc" xml:lang="zh-CN">
+<title id="archTitle">双通道游戏服务器架构</title><desc id="archDesc">客户端以两条 TCP 长连接分别接入逻辑网关和场景网关。只读查询直达 LogicWorker。写命令、登录与场景结算汇入 Scheduler，按多键有序派发给 LogicWorker。业务读写进入 Store，租约、路由、容量、票据、心跳和核销进入 Coordinator。</desc>
+<rect x="0" y="0" width="1920" height="1080" rx="0" fill="#f7f9fd" stroke="none" stroke-width="1.8"/>
+<g id="heading">
+<text x="50" y="81" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="40" font-weight="700" fill="#111d34">双通道游戏服务器架构</text>
+<path d="M1480 68h55" fill="none" stroke="#384c66" stroke-linejoin="round" stroke-linecap="round" stroke-width="3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1542 68) rotate(-90)" fill="#384c66"/>
+<text x="1558" y="76" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="500" fill="#384c66">业务流</text>
+<path d="M1690 68h57" fill="none" stroke="#6745b9" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.8" stroke-dasharray="8 7"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1754 68) rotate(-90)" fill="#6745b9"/>
+<text x="1770" y="76" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="500" fill="#384c66">协调流</text>
+</g>
+<g id="client">
+<rect x="778" y="23" width="364" height="108" rx="20" fill="#ffffff" stroke="#b7c7db" stroke-width="2"/>
+<g transform="translate(822 49) scale(2.25)" fill="none" stroke="#111d34" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 5.5h8c3 0 4.1 2.5 5 6.4l1 5a2.55 2.55 0 0 1-4.35 2.3L14.4 16H9.6l-3.25 3.2A2.55 2.55 0 0 1 2 16.9l1-5c.9-3.9 2-6.4 5-6.4Z"/><path d="M6 11h4m-2-2v4m7-1h.2m2-2h.2"/></g>
+<text x="902" y="71" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="30" font-weight="700" fill="#111d34">玩家客户端</text>
+<text x="902" y="106" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="23" font-weight="500" fill="#384c66">双 TCP 长连接</text>
+</g>
+<g id="logic-deployment">
+<rect x="48" y="216" width="438" height="496" rx="24" fill="#ebf3ff" stroke="#c6dbf6" stroke-width="1.7"/>
+<rect x="77" y="244" width="6" height="28" rx="3" fill="#145ac4" stroke="none" stroke-width="1.8"/>
+<text x="98" y="267" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="26" font-weight="700" fill="#145ac4">局外 · 无状态逻辑</text>
+<text x="98" y="296" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="20" font-weight="500" fill="#384c66">Deployment</text>
+</g>
+<g id="scene-realtime">
+<rect x="1184" y="216" width="688" height="496" rx="24" fill="#e7f7f4" stroke="#b6e2dd" stroke-width="1.7"/>
+<rect x="1209" y="244" width="6" height="28" rx="3" fill="#047767" stroke="none" stroke-width="1.8"/>
+<text x="1230" y="267" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="26" font-weight="700" fill="#047767">局内 · 有状态场景</text>
+<text x="1230" y="296" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="20" font-weight="500" fill="#384c66">低延迟内存房间</text>
+</g>
+<g id="adapters">
+<rect x="48" y="855" width="1824" height="194" rx="24" fill="#edf1f7" stroke="#c2cede" stroke-width="1.7"/>
+<text x="79" y="899" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="24" font-weight="700" fill="#384c66">可插拔底座</text>
+</g>
+<g id="logic-gateway">
+<rect x="80" y="322" width="382" height="122" rx="16" fill="#fcfeff" stroke="#6399df" stroke-width="2"/>
+<g transform="translate(130.5 348) scale(1.3333333333333333)" fill="none" stroke="#145ac4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" rx="2" width="18" height="17"/><path d="M6.5 9h11l-2.6-2.5M17.5 15h-11l2.6 2.5"/></g>
+<text x="292" y="374" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="28" font-weight="650" fill="#111d34" textLength="239" lengthAdjust="spacingAndGlyphs">LogicGateway × N</text>
+<text x="271" y="413" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">接入转发</text>
+</g>
+<g id="logic-worker">
+<rect x="80" y="553" width="382" height="122" rx="16" fill="#fcfeff" stroke="#6399df" stroke-width="2"/>
+<g transform="translate(138.5 579) scale(1.3333333333333333)" fill="none" stroke="#145ac4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9.8 5-9.8 5L2.2 7 12 2ZM2.2 12l9.8 5 9.8-5M2.2 17l9.8 5 9.8-5"/></g>
+<text x="292" y="605" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="28" font-weight="650" fill="#111d34" textLength="222" lengthAdjust="spacingAndGlyphs">LogicWorker × N</text>
+<text x="271" y="644" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">无状态业务 / 多实体 UoW</text>
+</g>
+<g id="scene-gateway">
+<rect x="1208" y="322" width="312" height="122" rx="16" fill="#fcfffe" stroke="#46ad9d" stroke-width="2"/>
+<g transform="translate(1222 348) scale(1.3333333333333333)" fill="none" stroke="#047767" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3.5" rx="2" width="18" height="17"/><path d="M6.5 9h11l-2.6-2.5M17.5 15h-11l2.6 2.5"/></g>
+<text x="1385" y="374" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="27" font-weight="650" fill="#111d34" textLength="238" lengthAdjust="spacingAndGlyphs">SceneGateway × N</text>
+<text x="1364" y="413" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66" textLength="229" lengthAdjust="spacingAndGlyphs">Deployment / 复用接入</text>
+</g>
+<g id="scene-placement">
+<rect x="1540" y="322" width="308" height="122" rx="16" fill="#fcfffe" stroke="#46ad9d" stroke-width="2"/>
+<g transform="translate(1563 348) scale(1.3333333333333333)" fill="none" stroke="#047767" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19 10c0 5.2-7 11.8-7 11.8S5 15.2 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/></g>
+<text x="1715" y="374" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="27" font-weight="650" fill="#111d34" textLength="209" lengthAdjust="spacingAndGlyphs">ScenePlacement</text>
+<text x="1694" y="413" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">独立选址 / 相对 TTL</text>
+</g>
+<g id="scene-host">
+<rect x="1208" y="553" width="438" height="122" rx="16" fill="#fcfffe" stroke="#46ad9d" stroke-width="2"/>
+<g transform="translate(1305 579) scale(1.3333333333333333)" fill="none" stroke="#047767" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3" width="19" height="7.5" rx="1.8"/><rect x="2.5" y="13.5" width="19" height="7.5" rx="1.8"/><path d="M6 6.8h.2m0 10.4h.2m6-10.4h5.4m-5.4 10.4h5.4"/></g>
+<text x="1448" y="605" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="28" font-weight="650" fill="#111d34" textLength="195" lengthAdjust="spacingAndGlyphs">SceneHost × N</text>
+<text x="1427" y="644" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">StatefulSet / 每房间协程</text>
+</g>
+<g id="scheduler">
+<rect x="648" y="524" width="360" height="174" rx="18" fill="#fff6e8" stroke="#d79444" stroke-width="2.2"/>
+<g transform="translate(691.5 550.5) scale(1.4583333333333333)" fill="none" stroke="#a75200" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.7" width="5.3" height="5.3" rx="1.3"/><rect x="2" y="16" width="5.3" height="5.3" rx="1.3"/><rect x="16.7" y="9.35" width="5.3" height="5.3" rx="1.3"/><path d="M7.4 5.35h2a2.5 2.5 0 0 1 2.6 2.5v8.3a2.5 2.5 0 0 1-2.6 2.5h-2M12 12h4.7"/></g>
+<text x="744" y="577" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="31" font-weight="700" fill="#111d34" textLength="143" lengthAdjust="spacingAndGlyphs">Scheduler</text>
+<text x="895" y="576" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="21" font-weight="600" fill="#a75200" textLength="83" lengthAdjust="spacingAndGlyphs">(shardId)</text>
+<path d="M676 596H980" fill="none" stroke="#d79444" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.3"/>
+<text x="828" y="630" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">StatefulSet / 独立串行调度</text>
+<text x="828" y="664" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22.5" font-weight="500" fill="#384c66">Mailbox / 会话</text>
+</g>
+<g id="store">
+<rect x="78" y="918" width="541" height="106" rx="15" fill="#ffffff" stroke="#b7c7db" stroke-width="1.8"/>
+<g transform="translate(99 947) scale(1.9166666666666667)" fill="none" stroke="#145ac4" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5.2" rx="8.7" ry="3.2"/><path d="M3.3 5.2v13.5c0 1.8 3.9 3.3 8.7 3.3s8.7-1.5 8.7-3.3V5.2m-17.4 6.7c0 1.8 3.9 3.3 8.7 3.3s8.7-1.5 8.7-3.3"/></g>
+<text x="165" y="961" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="29" font-weight="700" fill="#111d34" textLength="72" lengthAdjust="spacingAndGlyphs">Store</text>
+<text x="261" y="960" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="22" font-weight="500" fill="#384c66" textLength="202" lengthAdjust="spacingAndGlyphs">memory / MongoDB</text>
+<text x="165" y="1000" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="22" font-weight="500" fill="#384c66">Epoch / 多实体事务 / 回执 / Outbox</text>
+</g>
+<g id="coordinator">
+<rect x="648" y="918" width="1194" height="106" rx="15" fill="#ffffff" stroke="#b7c7db" stroke-width="1.8"/>
+<g transform="translate(677 947) scale(1.9166666666666667)" fill="none" stroke="#6745b9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="4.5" r="2.6"/><circle cx="4.5" cy="18.5" r="2.6"/><circle cx="19.5" cy="18.5" r="2.6"/><circle cx="12" cy="12.3" r="2.1"/><path d="M12 7.2v2.9m1.9 3.7 3.5 3m-7.3-3-3.5 3"/></g>
+<text x="745" y="961" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="29" font-weight="700" fill="#111d34">Coordinator</text>
+<text x="745" y="997" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="start" font-size="22" font-weight="500" fill="#384c66">memory / Redis</text>
+<path d="M1002 940V1002" fill="none" stroke="#b7c7db" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.7"/>
+<g transform="translate(1072.5 955.5) scale(1.2916666666666667)" fill="none" stroke="#6745b9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></g>
+<text x="1116" y="980" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="600" fill="#384c66">租约</text>
+<g transform="translate(1254.5 955.5) scale(1.2916666666666667)" fill="none" stroke="#6745b9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6h9a3 3 0 0 1 0 6h-11a3 3 0 0 0 0 6h9"/></g>
+<text x="1298" y="980" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="600" fill="#384c66">路由</text>
+<g transform="translate(1436.5 955.5) scale(1.2916666666666667)" fill="none" stroke="#6745b9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v4a3 3 0 0 0 0 6v4H2v-4a3 3 0 0 0 0-6V5Zm13 0v2m0 4v2m0 4v2"/></g>
+<text x="1480" y="980" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="600" fill="#384c66">票据</text>
+<g transform="translate(1618.5 955.5) scale(1.2916666666666667)" fill="none" stroke="#6745b9" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5Zm0 5h20"/></g>
+<text x="1662" y="980" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="23" font-weight="600" fill="#384c66">宿主目录</text>
+</g>
+<g id="paths">
+<g id="client-to-logic">
+<path d="M845 132 V153 Q845 173 825 173 H424 Q404 173 404 193 V312" fill="none" stroke="#145ac4" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(404 321) rotate(0)" fill="#145ac4"/>
+</g>
+<g id="client-to-scene">
+<path d="M1075 132 V153 Q1075 173 1095 173 H1457 Q1477 173 1477 193 V312" fill="none" stroke="#047767" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1477 321) rotate(0)" fill="#047767"/>
+</g>
+<rect x="508" y="123" width="45" height="32" rx="8" fill="#145ac4" stroke="none" stroke-width="1.8"/>
+<text x="530" y="147" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="21" font-weight="700" fill="#f7f9fd">01</text>
+<text x="567" y="148" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="25" font-weight="650" fill="#145ac4">逻辑连接</text>
+<rect x="1194" y="123" width="45" height="32" rx="8" fill="#047767" stroke="none" stroke-width="1.8"/>
+<text x="1216" y="147" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="21" font-weight="700" fill="#f7f9fd">02</text>
+<text x="1253" y="148" font-family="'Microsoft YaHei', 'Noto Sans SC', 'PingFang SC', sans-serif" text-anchor="start" font-size="25" font-weight="650" fill="#047767">场景连接</text>
+<g id="logic-to-worker">
+<path d="M271 445V543" fill="none" stroke="#145ac4" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(271 552) rotate(0)" fill="#145ac4"/>
+</g>
+<rect x="131" y="473" width="280" height="46" rx="8" fill="#ebf3ff" stroke="none" stroke-width="1.8"/>
+<text x="271" y="505" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22" font-weight="500" fill="#145ac4">常态直连（只读查询）</text>
+<g id="logic-to-scheduler">
+<path d="M463 383 H808 Q828 383 828 403 V514" fill="none" stroke="#a75200" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(828 523) rotate(0)" fill="#a75200"/>
+</g>
+<text x="648" y="361" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="23" font-weight="600" fill="#a75200">写命令 / 登录（需串行）</text>
+<g id="scheduler-to-worker">
+<path d="M647 614H472" fill="none" stroke="#a75200" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(463 614) rotate(90)" fill="#a75200"/>
+</g>
+<text x="566" y="593" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22" font-weight="550" fill="#a75200">多键有序派发</text>
+<g id="host-to-scheduler">
+<path d="M1207 614H1018" fill="none" stroke="#a75200" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1009 614) rotate(90)" fill="#a75200"/>
+</g>
+<text x="1100" y="593" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22" font-weight="550" fill="#a75200">结算事件回投</text>
+<text x="1100" y="653" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="20" font-weight="500" fill="#a75200">需串行</text>
+<g id="gateway-to-host">
+<path d="M1330 445V543" fill="none" stroke="#047767" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1330 552) rotate(0)" fill="#047767"/>
+</g>
+<rect x="1236" y="473" width="188" height="46" rx="8" fill="#e7f7f4" stroke="none" stroke-width="1.8"/>
+<text x="1330" y="505" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22" font-weight="600" fill="#047767" textLength="145" lengthAdjust="spacingAndGlyphs">transport.Mux</text>
+<g id="placement-to-host">
+<path d="M1582 445V543" fill="none" stroke="#047767" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1582 552) rotate(0)" fill="#047767"/>
+</g>
+<rect x="1470" y="473" width="224" height="46" rx="8" fill="#e7f7f4" stroke="none" stroke-width="1.8"/>
+<text x="1582" y="505" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="22" font-weight="600" fill="#047767" textLength="175" lengthAdjust="spacingAndGlyphs">Prepare / Activate</text>
+<g id="worker-to-store">
+<path d="M271 676V908" fill="none" stroke="#145ac4" stroke-linejoin="round" stroke-linecap="round" stroke-width="3.3"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(271 917) rotate(0)" fill="#145ac4"/>
+</g>
+<g id="scheduler-to-coordinator">
+<path d="M828 699V908" fill="none" stroke="#6745b9" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.8" stroke-dasharray="9 9"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(828 917) rotate(0)" fill="#6745b9"/>
+</g>
+<g id="host-to-coordinator">
+<path d="M1427 676V908" fill="none" stroke="#6745b9" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.8" stroke-dasharray="9 9"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1427 917) rotate(0)" fill="#6745b9"/>
+</g>
+<g id="placement-to-coordinator">
+<path d="M1767 445V908" fill="none" stroke="#6745b9" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.8" stroke-dasharray="9 9"/>
+<path d="M 0 0 L -8 -15 L 8 -15 Z" transform="translate(1767 917) rotate(0)" fill="#6745b9"/>
+</g>
+<rect x="141.5" y="757" width="259" height="50" rx="9" fill="#f7f9fd" stroke="none" stroke-width="1.8"/>
+<text x="271" y="791" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="23" font-weight="550" fill="#145ac4">读写 / 多实体事务</text>
+<rect x="745.5" y="757" width="165" height="50" rx="9" fill="#f7f9fd" stroke="none" stroke-width="1.8"/>
+<text x="828" y="791" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="23" font-weight="550" fill="#6745b9">租约 / 路由</text>
+<rect x="1344.5" y="757" width="165" height="50" rx="9" fill="#f7f9fd" stroke="none" stroke-width="1.8"/>
+<text x="1427" y="791" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="23" font-weight="550" fill="#6745b9">心跳 / 核销</text>
+<rect x="1684.5" y="757" width="165" height="50" rx="9" fill="#f7f9fd" stroke="none" stroke-width="1.8"/>
+<text x="1767" y="791" font-family="'Segoe UI', 'Noto Sans SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="23" font-weight="550" fill="#6745b9">容量 / 票据</text>
+</g>
+</svg>

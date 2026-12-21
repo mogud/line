@@ -88,6 +88,7 @@ pub struct LogicGateway {
 	server: transport.Server
 	localSched: ?Scheduler
 	localCoord: ?Coordinator
+	localWorker: ?LogicWorker
 	stopping: ^atomic.Bool
 }
 
@@ -96,6 +97,16 @@ def LogicGateway {
 	/// Automatically registers a drain hook so Scheduler lease loss / fencing closes
 	/// the gateway listener immediately.
 	pub fun StartLocal(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler) -> LogicGateway ! core.Error {
+		LogicGateway.startLocalInner(cfg, coord, scheduler, Option[LogicWorker].None)
+	}
+
+	/// Starts a LogicGateway co-located in-process with `scheduler` and a direct
+	/// `LogicWorker` for read-only `"query"` frames (bypassing `Scheduler` completely).
+	pub fun StartLocalWithWorker(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler, worker: LogicWorker) -> LogicGateway ! core.Error {
+		LogicGateway.startLocalInner(cfg, coord, scheduler, Option[LogicWorker].Some(worker))
+	}
+
+	fun startLocalInner(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler, worker: ?LogicWorker) -> LogicGateway ! core.Error {
 		try cfg.Validate()
 		let srv = try transport.Server.Listen(transport.ServerOptions{
 			host: cfg.net.bindHost
@@ -111,11 +122,12 @@ def LogicGateway {
 			server: srv
 			localSched: .Some(scheduler)
 			localCoord: .Some(coord)
+			localWorker: worker
 			stopping: box atomic.Bool.New(false)
 		}
 		gw.health.SetReady(true)
 		scheduler.RegisterDrainHook(() => { gw.Drain() })
-		gw.server.Start((conn) => { gw.serveLocalConn(conn, coord, scheduler) })
+		gw.server.Start((conn) => { gw.serveLocalConn(conn, coord, scheduler, worker) })
 		.Ok(gw)
 	}
 
@@ -141,6 +153,7 @@ def LogicGateway {
 			server: srv
 			localSched: .None
 			localCoord: .None
+			localWorker: .None
 			stopping: box atomic.Bool.New(false)
 		}
 		gw.health.SetReady(true)
@@ -156,7 +169,7 @@ def LogicGateway {
 		self.server.ActiveConns()
 	}
 
-	fun serveLocalConn(self, conn: transport.Conn, coord: Coordinator, scheduler: Scheduler) {
+	fun serveLocalConn(self, conn: transport.Conn, coord: Coordinator, scheduler: Scheduler, workerOpt: ?LogicWorker) {
 		var authedPlayerId: I64 = 0
 		var authedSessionId: I64 = 0
 		defer {
@@ -192,6 +205,45 @@ def LogicGateway {
 					.Err(e) => {
 						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "err"; id: 0; body: FormatErrorBody(e) }) {
 							return
+						}
+					}
+				}
+				continue
+			}
+			if frame.kind == "query" {
+				if authedPlayerId <= 0 {
+					if let .Err(_) = conn.WriteFrame(core.Frame{
+						kind: "err"
+						id: frame.id
+						body: FormatErrorBody(core.Error.Rejected("unauthenticated", "login required before sending queries"))
+					}) {
+						return
+					}
+					continue
+				}
+				match workerOpt {
+					.None => {
+						if let .Err(_) = conn.WriteFrame(core.Frame{
+							kind: "err"
+							id: frame.id
+							body: FormatErrorBody(core.Error.Invalid("query-disabled", "query worker not attached"))
+						}) {
+							return
+						}
+					}
+					.Some(worker) => {
+						let pair = SplitFirstLine(frame.body)
+						match worker.ExecuteQuery(authedPlayerId, pair.head, pair.tail) {
+							.Ok(reply) => {
+								if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: frame.id; body: reply }) {
+									return
+								}
+							}
+							.Err(e) => {
+								if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "err"; id: frame.id; body: FormatErrorBody(e) }) {
+									return
+								}
+							}
 						}
 					}
 				}

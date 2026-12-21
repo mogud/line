@@ -54,6 +54,10 @@ pub struct Store {
 	///    - On any other `.Err(e)`: aborts and returns `.Err(e)`.
 	pub executeTx: (core.TxIntent, List[core.EntityKey], TxRunner) -> TxResult ! core.Error
 
+	/// Reads current snapshots for `keys` without starting a write transaction or
+	/// recording receipts. Used by read-only queries (`LogicWorker.ExecuteQuery`).
+	pub readEntities: (List[core.EntityKey]) -> List[core.Snapshot] ! core.Error
+
 	/// Fetches up to `limit` unacknowledged outbox records for `shardId` in FIFO order.
 	pub fetchOutbox: (I64, I64) -> List[OutboxRecord] ! core.Error
 
@@ -81,6 +85,11 @@ def Store {
 		}
 		let validKeys = try core.ValidateParticipants(keys)
 		self.executeTx(intent, validKeys, run)
+	}
+
+	pub fun ReadEntities(self, keys: List[core.EntityKey]) -> List[core.Snapshot] ! core.Error {
+		let validKeys = try core.ValidateParticipants(keys)
+		self.readEntities(validKeys)
 	}
 
 	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[OutboxRecord] ! core.Error {

@@ -6,6 +6,7 @@
 pub type ParticipantResolver = (I64, String) -> List[EntityKey] ! Error
 pub type CommandHandler = (^TxContext, I64, String) -> String ! Error
 pub type EventHandler = (^TxContext, I64, String) -> Unit ! Error
+pub type QueryHandler = (^TxContext, I64, String) -> String ! Error
 
 pub struct CommandSpec {
 	pub name: String
@@ -19,14 +20,21 @@ pub struct EventSpec {
 	pub handle: EventHandler
 }
 
+pub struct QuerySpec {
+	pub name: String
+	pub participants: ParticipantResolver
+	pub handle: QueryHandler
+}
+
 pub struct LogicRegistry {
 	commands: Map[String, CommandSpec]
 	events: Map[String, EventSpec]
+	queries: Map[String, QuerySpec]
 }
 
 def LogicRegistry {
 	pub fun New() -> LogicRegistry {
-		LogicRegistry{ commands: [:]; events: [:] }
+		LogicRegistry{ commands: [:]; events: [:]; queries: [:] }
 	}
 
 	pub fun RegisterCommand(var self, spec: CommandSpec) -> Unit ! Error {
@@ -57,6 +65,30 @@ def LogicRegistry {
 
 	pub fun FindEvent(self, name: String) -> ?EventSpec {
 		self.events.Get(name)
+	}
+
+	pub fun RegisterQuery(var self, spec: QuerySpec) -> Unit ! Error {
+		if spec.name.Len() == 0 {
+			return .Err(Error.Invalid("query-name", "query name must not be empty"))
+		}
+		if let .Some(_) = self.queries.Get(spec.name) {
+			return .Err(Error.Invalid("duplicate-query", "query already registered: " + spec.name))
+		}
+		self.queries.Set(spec.name, spec)
+		.Ok(.())
+	}
+
+	pub fun FindQuery(self, name: String) -> ?QuerySpec {
+		self.queries.Get(name)
+	}
+
+	pub fun ResolveQueryKeys(self, name: String, actorId: I64, payload: String) -> List[EntityKey] ! Error {
+		let spec = match self.queries.Get(name) {
+			.Some(s) => s
+			.None => return .Err(Error.Invalid("unknown-query", "unregistered query: " + name))
+		}
+		let raw = try spec.participants(actorId, payload)
+		ValidateParticipants(raw)
 	}
 
 	pub fun ResolveCommandKeys(self, name: String, actorId: I64, payload: String) -> List[EntityKey] ! Error {

@@ -251,6 +251,28 @@ def ScenePlacement {
 		.Ok(.())
 	}
 
+	/// Issues a fresh single-use scene reconnect ticket for `(roomId, playerId)` on `advertiseAddr`.
+	pub fun ReissueTicket(self, roomId: I64, playerId: I64, advertiseAddr: String) -> String ! core.Error {
+		if roomId <= 0 || playerId <= 0 || advertiseAddr.Len() == 0 {
+			return .Err(core.Error.Invalid("reissue-ticket", "roomId > 0, playerId > 0, non-empty advertiseAddr required"))
+		}
+		let seq = box 0
+		self.mu.With((st) => {
+			*seq = st.nextTokenSeq
+			st.nextTokenSeq += 1
+		})
+		let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + playerId.ToString() + ":" + (*seq).ToString()
+		try self.coord.IssueTicket(TicketRecord{
+			token: token
+			kind: "scene"
+			playerId: playerId
+			targetId: roomId
+			targetAddr: advertiseAddr
+			meta: "reconnect"
+		}, self.cfg.ticketTtlMs)
+		.Ok(token)
+	}
+
 	fun removeHold(self, roomId: I64) -> ?LocalHold {
 		let removed = box Option[LocalHold].None
 		self.mu.With((st) => {
