@@ -15,6 +15,7 @@ import line.runtime
 import mongo
 import mongo.bson
 import std.strings
+import std.time
 
 /// Cloud-native configuration for `MongoStore`.
 ///
@@ -37,6 +38,8 @@ pub struct Config {
 	pub entitiesCollection: String
 	pub receiptsCollection: String
 	pub outboxCollection: String
+	/// TTL in seconds for `line_receipts` automatic expiration (`0` disables TTL index; default `3600` = 1h).
+	pub receiptTtlSeconds: I64
 }
 
 def Config {
@@ -59,6 +62,7 @@ def Config {
 			entitiesCollection: "line_entities"
 			receiptsCollection: "line_receipts"
 			outboxCollection: "line_outbox"
+			receiptTtlSeconds: 3600
 		}
 	}
 
@@ -82,6 +86,7 @@ def Config {
 			entitiesCollection: runtime.EnvString("LINE_MONGO_ENTITIES_COL", d.entitiesCollection)
 			receiptsCollection: runtime.EnvString("LINE_MONGO_RECEIPTS_COL", d.receiptsCollection)
 			outboxCollection: runtime.EnvString("LINE_MONGO_OUTBOX_COL", d.outboxCollection)
+			receiptTtlSeconds: try runtime.EnvI64("LINE_MONGO_RECEIPT_TTL_SEC", d.receiptTtlSeconds)
 		}
 		try cfg.Validate()
 		.Ok(cfg)
@@ -109,6 +114,9 @@ def Config {
 		if self.shardsCollection.Len() == 0 || self.entitiesCollection.Len() == 0 || self.receiptsCollection.Len() == 0 || self.outboxCollection.Len() == 0 {
 			return .Err(core.Error.Invalid("mongo-config", "collection names must not be empty"))
 		}
+		if self.receiptTtlSeconds < 0 {
+			return .Err(core.Error.Invalid("mongo-config", "receiptTtlSeconds must be >= 0"))
+		}
 		.Ok(.())
 	}
 }
@@ -121,6 +129,7 @@ pub struct MongoStore {
 	entitiesCol: String
 	receiptsCol: String
 	outboxCol: String
+	receiptTtlSeconds: I64
 }
 
 fun MapMongoError(err: mongo.Error) -> core.Error {
@@ -184,7 +193,7 @@ fun DecodePlayerEvents(doc: bson.Document) -> List[core.PlayerEvent] ! mongo.Err
 }
 
 fun EncodeReceiptDoc(id: String, r: core.Receipt, events: List[core.PlayerEvent]) -> bson.Document {
-	bson.D().Str("_id", id).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events))
+	bson.D().Str("_id", id).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events)).Add("createdAt", bson.Value.DateTime(time.SystemTime.Now().UnixMillis()))
 }
 
 fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
@@ -287,6 +296,7 @@ def MongoStore {
 			entitiesCol: cfg.entitiesCollection
 			receiptsCol: cfg.receiptsCollection
 			outboxCol: cfg.outboxCollection
+			receiptTtlSeconds: cfg.receiptTtlSeconds
 		})
 	}
 
@@ -302,7 +312,12 @@ def MongoStore {
 		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.outboxCol).ArrayOf("indexes", [bson.Value.Object(outboxIdx)])))
 
 		let receiptIdx = bson.D().Str("name", "idx_receipt_actor_req").Doc("key", bson.D().Int("actorId", 1).Int("requestId", 1)).BoolVal("unique", true)
-		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.receiptsCol).ArrayOf("indexes", [bson.Value.Object(receiptIdx)])))
+		let receiptIndexes: List[bson.Value] = [bson.Value.Object(receiptIdx)]
+		if self.receiptTtlSeconds > 0 {
+			let ttlIdx = bson.D().Str("name", "idx_receipt_ttl").Doc("key", bson.D().Int("createdAt", 1)).Long("expireAfterSeconds", self.receiptTtlSeconds)
+			receiptIndexes.Push(bson.Value.Object(ttlIdx))
+		}
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.receiptsCol).ArrayOf("indexes", receiptIndexes)))
 
 		let entityIdx = bson.D().Str("name", "idx_entity_kind_id").Doc("key", bson.D().Int("kind", 1).Int("entityId", 1)).BoolVal("unique", true)
 		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.entitiesCol).ArrayOf("indexes", [bson.Value.Object(entityIdx)])))
