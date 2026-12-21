@@ -6,7 +6,9 @@ Dual-channel game server framework in **Lin 0.19.1**: serialized out-of-game log
 
 ---
 
-## Architecture / 目录结构
+## Architecture / 架构与目录结构
+
+![Line Architecture](docs/architecture.jpg)
 
 ```text
 line/
