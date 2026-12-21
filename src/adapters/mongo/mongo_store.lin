@@ -207,14 +207,14 @@ fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
 	let events = try DecodePlayerEvents(doc)
 	.Ok(runtime.TxResult{
 		receipt: core.Receipt{
-		actorId: actorId
-		requestId: requestId
-		command: command
-		body: body
-		ok: ok
-		reply: reply
-		errorCode: errorCode
-	}
+			actorId: actorId
+			requestId: requestId
+			command: command
+			body: body
+			ok: ok
+			reply: reply
+			errorCode: errorCode
+		}
 		playerEvents: events
 		replayed: true
 	})

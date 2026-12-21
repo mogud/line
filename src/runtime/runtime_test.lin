@@ -45,118 +45,118 @@ fun NewStubStore() -> StubStoreHandle {
 
 	let store = Store{
 		claimEpoch: (shardId) => {
-		let next = box 0
-		mu.With((st) => {
-			let cur = st.epochs.Get(shardId) ?? 0
-			*next = cur + 1
-			st.epochs.Set(shardId, *next)
-		})
-		.Ok(*next)
-	}
+			let next = box 0
+			mu.With((st) => {
+				let cur = st.epochs.Get(shardId) ?? 0
+				*next = cur + 1
+				st.epochs.Set(shardId, *next)
+			})
+			.Ok(*next)
+		}
 		executeTx: (intent, keys, run) => {
-		let result = box Option[TxResult].None
-		let err = box Option[core.Error].None
-		mu.With((st) => {
-			st.txCalls += 1
-			if st.forceFenced {
-				*err = .Some(core.Error.Fenced("fenced-test", "forced fence"))
-				return
-			}
-			let curEpoch = st.epochs.Get(intent.shardId) ?? 0
-			if curEpoch != intent.epoch {
-				*err = .Some(core.Error.Fenced("epoch-mismatch", "stale epoch"))
-				return
-			}
-			if st.failRetryableRemaining > 0 {
-				st.failRetryableRemaining -= 1
-				*err = .Some(core.Error.Retryable("write-conflict", "transient conflict"))
-				return
-			}
-			let rkey = intent.actorId.ToString() + ":" + intent.requestId.ToString()
-			if let .Some(existing) = st.receipts.Get(rkey) {
-				if existing.receipt.command != intent.command || existing.receipt.body != intent.body {
-					*err = .Some(core.Error.Invalid("id-reused", "requestId reused"))
+			let result = box Option[TxResult].None
+			let err = box Option[core.Error].None
+			mu.With((st) => {
+				st.txCalls += 1
+				if st.forceFenced {
+					*err = .Some(core.Error.Fenced("fenced-test", "forced fence"))
 					return
 				}
-				*result = .Some(TxResult{
-					receipt: existing.receipt
-					playerEvents: existing.events
-					replayed: true
-				})
-				return
-			}
-			let loaded: List[core.Snapshot] = []
-			for k in keys {
-				let ks = k.KeyString()
-				match st.entities.Get(ks) {
-					.Some(s) => loaded.Push(s)
-					.None => loaded.Push(core.Snapshot{
-						key: k
-						version: 0
-						data: ""
-						exists: false
-					})
+				let curEpoch = st.epochs.Get(intent.shardId) ?? 0
+				if curEpoch != intent.epoch {
+					*err = .Some(core.Error.Fenced("epoch-mismatch", "stale epoch"))
+					return
 				}
-			}
-			let ctx = box core.TxContext.New(loaded)
-			match run(ctx) {
-				.Ok(reply) => {
-					for m in (*ctx).Mutations() {
-						st.entities.Set(m.key.KeyString(), core.Snapshot{
-							key: m.key
-							version: m.nextVersion
-							data: m.data
-							exists: true
+				if st.failRetryableRemaining > 0 {
+					st.failRetryableRemaining -= 1
+					*err = .Some(core.Error.Retryable("write-conflict", "transient conflict"))
+					return
+				}
+				let rkey = intent.actorId.ToString() + ":" + intent.requestId.ToString()
+				if let .Some(existing) = st.receipts.Get(rkey) {
+					if existing.receipt.command != intent.command || existing.receipt.body != intent.body {
+						*err = .Some(core.Error.Invalid("id-reused", "requestId reused"))
+						return
+					}
+					*result = .Some(TxResult{
+						receipt: existing.receipt
+						playerEvents: existing.events
+						replayed: true
+					})
+					return
+				}
+				let loaded: List[core.Snapshot] = []
+				for k in keys {
+					let ks = k.KeyString()
+					match st.entities.Get(ks) {
+						.Some(s) => loaded.Push(s)
+						.None => loaded.Push(core.Snapshot{
+							key: k
+							version: 0
+							data: ""
+							exists: false
 						})
 					}
-					let rec = core.Receipt{
-						actorId: intent.actorId
-						requestId: intent.requestId
-						command: intent.command
-						body: intent.body
-						ok: true
-						reply: reply
-						errorCode: ""
-					}
-					let evs = (*ctx).playerEvents
-					st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: evs })
-					*result = .Some(TxResult{ receipt: rec; playerEvents: evs; replayed: false })
 				}
-				.Err(e) => {
-					match e.kind {
-						.Rejected => {
-							let rec = core.Receipt{
-								actorId: intent.actorId
-								requestId: intent.requestId
-								command: intent.command
-								body: intent.body
-								ok: false
-								reply: e.message
-								errorCode: e.code
+				let ctx = box core.TxContext.New(loaded)
+				match run(ctx) {
+					.Ok(reply) => {
+						for m in (*ctx).Mutations() {
+							st.entities.Set(m.key.KeyString(), core.Snapshot{
+								key: m.key
+								version: m.nextVersion
+								data: m.data
+								exists: true
+							})
+						}
+						let rec = core.Receipt{
+							actorId: intent.actorId
+							requestId: intent.requestId
+							command: intent.command
+							body: intent.body
+							ok: true
+							reply: reply
+							errorCode: ""
+						}
+						let evs = (*ctx).playerEvents
+						st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: evs })
+						*result = .Some(TxResult{ receipt: rec; playerEvents: evs; replayed: false })
+					}
+					.Err(e) => {
+						match e.kind {
+							.Rejected => {
+								let rec = core.Receipt{
+									actorId: intent.actorId
+									requestId: intent.requestId
+									command: intent.command
+									body: intent.body
+									ok: false
+									reply: e.message
+									errorCode: e.code
+								}
+								let emptyEvs: List[core.PlayerEvent] = []
+								st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: emptyEvs })
+								*result = .Some(TxResult{ receipt: rec; playerEvents: emptyEvs; replayed: false })
 							}
-							let emptyEvs: List[core.PlayerEvent] = []
-							st.receipts.Set(rkey, StubReceiptEntry{ receipt: rec; events: emptyEvs })
-							*result = .Some(TxResult{ receipt: rec; playerEvents: emptyEvs; replayed: false })
-						}
-						_ => {
-							*err = .Some(e)
+							_ => {
+								*err = .Some(e)
+							}
 						}
 					}
 				}
+			})
+			if let .Some(e) = *err {
+				return .Err(e)
 			}
-		})
-		if let .Some(e) = *err {
-			return .Err(e)
+			match *result {
+				.Some(r) => .Ok(r)
+				.None => .Err(core.Error.Internal("stub-store", "missing tx result"))
+			}
 		}
-		match *result {
-			.Some(r) => .Ok(r)
-			.None => .Err(core.Error.Internal("stub-store", "missing tx result"))
-		}
-	}
 		fetchOutbox: (_, _) => {
-		let empty: List[OutboxRecord] = []
-		.Ok(empty)
-	}
+			let empty: List[OutboxRecord] = []
+			.Ok(empty)
+		}
 		ackOutbox: (_) => { .Ok(.()) }
 		close: () => {}
 	}
@@ -185,97 +185,97 @@ fun NewStubCoord() -> StubCoordHandle {
 
 	let coord = Coordinator{
 		acquireLease: (shardId, ownerId, _) => {
-		let ok = box false
-		mu.With((st) => {
-			match st.leases.Get(shardId) {
-				.Some(cur) => {
+			let ok = box false
+			mu.With((st) => {
+				match st.leases.Get(shardId) {
+					.Some(cur) => {
+						if cur == ownerId {
+							*ok = true
+						}
+					}
+					.None => {
+						st.leases.Set(shardId, ownerId)
+						*ok = true
+					}
+				}
+			})
+			.Ok(*ok)
+		}
+		renewLease: (shardId, ownerId, _) => {
+			let ok = box false
+			mu.With((st) => {
+				if let .Some(cur) = st.leases.Get(shardId) {
 					if cur == ownerId {
 						*ok = true
 					}
 				}
-				.None => {
-					st.leases.Set(shardId, ownerId)
-					*ok = true
-				}
-			}
-		})
-		.Ok(*ok)
-	}
-		renewLease: (shardId, ownerId, _) => {
-		let ok = box false
-		mu.With((st) => {
-			if let .Some(cur) = st.leases.Get(shardId) {
-				if cur == ownerId {
-					*ok = true
-				}
-			}
-		})
-		.Ok(*ok)
-	}
+			})
+			.Ok(*ok)
+		}
 		releaseLease: (shardId, ownerId) => {
-		mu.With((st) => {
-			if let .Some(cur) = st.leases.Get(shardId) {
-				if cur == ownerId {
-					_ = st.leases.Delete(shardId)
+			mu.With((st) => {
+				if let .Some(cur) = st.leases.Get(shardId) {
+					if cur == ownerId {
+						_ = st.leases.Delete(shardId)
+					}
 				}
-			}
-		})
-		.Ok(.())
-	}
+			})
+			.Ok(.())
+		}
 		bindRoute: (playerId, route, _) => {
-		mu.With((st) => { st.routes.Set(playerId, route) })
-		.Ok(.())
-	}
+			mu.With((st) => { st.routes.Set(playerId, route) })
+			.Ok(.())
+		}
 		lookupRoute: (playerId) => {
-		let found = box Option[PlayerRoute].None
-		mu.With((st) => {
-			*found = st.routes.Get(playerId)
-		})
-		.Ok(*found)
-	}
+			let found = box Option[PlayerRoute].None
+			mu.With((st) => {
+				*found = st.routes.Get(playerId)
+			})
+			.Ok(*found)
+		}
 		detachRoute: (playerId, sessionId) => {
-		mu.With((st) => {
-			if let .Some(cur) = st.routes.Get(playerId) {
-				if cur.sessionId == sessionId {
-					_ = st.routes.Delete(playerId)
+			mu.With((st) => {
+				if let .Some(cur) = st.routes.Get(playerId) {
+					if cur.sessionId == sessionId {
+						_ = st.routes.Delete(playerId)
+					}
 				}
-			}
-		})
-		.Ok(.())
-	}
+			})
+			.Ok(.())
+		}
 		issueTicket: (ticket, _) => {
-		mu.With((st) => { st.tickets.Set(ticket.token, ticket) })
-		.Ok(.())
-	}
+			mu.With((st) => { st.tickets.Set(ticket.token, ticket) })
+			.Ok(.())
+		}
 		redeemTicket: (token) => {
-		let found = box Option[TicketRecord].None
-		mu.With((st) => {
-			if let .Some(t) = st.tickets.Get(token) {
-				_ = st.tickets.Delete(token)
-				*found = .Some(t)
-			}
-		})
-		.Ok(*found)
-	}
+			let found = box Option[TicketRecord].None
+			mu.With((st) => {
+				if let .Some(t) = st.tickets.Get(token) {
+					_ = st.tickets.Delete(token)
+					*found = .Some(t)
+				}
+			})
+			.Ok(*found)
+		}
 		registerHost: (host, _) => {
-		mu.With((st) => { st.hosts.Set(host.hostId, host) })
-		.Ok(.())
-	}
+			mu.With((st) => { st.hosts.Set(host.hostId, host) })
+			.Ok(.())
+		}
 		listHosts: () => {
-		let out: List[SceneHostInfo] = []
-		mu.With((st) => {
-			for h in st.hosts.Values() {
-				out.Push(h)
-			}
-		})
-		.Ok(out)
-	}
+			let out: List[SceneHostInfo] = []
+			mu.With((st) => {
+				for h in st.hosts.Values() {
+					out.Push(h)
+				}
+			})
+			.Ok(out)
+		}
 		removeHost: (hostId) => {
-		mu.With((st) => {
-			_ = st.hosts.Delete(hostId)
-		})
-		.Ok(.())
-	}
+			mu.With((st) => {
+				_ = st.hosts.Delete(hostId)
+			})
+			.Ok(.())
+		}
 		close: () => {}
 	}
 	StubCoordHandle{ coord: coord; mu: mu }
@@ -396,16 +396,16 @@ fun TestSchedulerSerialRetryAndFencingDrain(t: ^testing.Test) {
 		name: "inc"
 		participants: (actorId, _) => { .Ok([core.EntityKey.New("player", actorId)]) }
 		handle: (ctx, actorId, payload) => {
-		trackConcurrency()
-		let key = core.EntityKey.New("player", actorId)
-		let cur = match try (*ctx).GetRaw(key) {
-			.Some(s) => I64.Parse(s) ?? 0
-			.None => 0
+			trackConcurrency()
+			let key = core.EntityKey.New("player", actorId)
+			let cur = match try (*ctx).GetRaw(key) {
+				.Some(s) => I64.Parse(s) ?? 0
+				.None => 0
+			}
+			let next = cur + (I64.Parse(payload) ?? 1)
+			try (*ctx).PutRaw(key, next.ToString())
+			.Ok(next.ToString())
 		}
-		let next = cur + (I64.Parse(payload) ?? 1)
-		try (*ctx).PutRaw(key, next.ToString())
-		.Ok(next.ToString())
-	}
 	}) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
@@ -415,16 +415,16 @@ fun TestSchedulerSerialRetryAndFencingDrain(t: ^testing.Test) {
 		name: "bonus"
 		participants: (targetId, _) => { .Ok([core.EntityKey.New("player", targetId)]) }
 		handle: (ctx, targetId, payload) => {
-		trackConcurrency()
-		let key = core.EntityKey.New("player", targetId)
-		let cur = match try (*ctx).GetRaw(key) {
-			.Some(s) => I64.Parse(s) ?? 0
-			.None => 0
+			trackConcurrency()
+			let key = core.EntityKey.New("player", targetId)
+			let cur = match try (*ctx).GetRaw(key) {
+				.Some(s) => I64.Parse(s) ?? 0
+				.None => 0
+			}
+			let next = cur + (I64.Parse(payload) ?? 1)
+			try (*ctx).PutRaw(key, next.ToString())
+			.Ok(.())
 		}
-		let next = cur + (I64.Parse(payload) ?? 1)
-		try (*ctx).PutRaw(key, next.ToString())
-		.Ok(.())
-	}
 	}) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
@@ -683,18 +683,18 @@ fun TestSceneHostAndGatewayEndToEndSettlement(t: ^testing.Test) {
 		let hooks = core.RoomHooks{
 			onJoin: (pid, _) => { .Ok("joined:" + pid.ToString()) }
 			onInput: (_, _, payload) => {
-			if payload == "hit" {
-				*hp -= 10
-				return .Ok(.Some("hp:" + (*hp).ToString()))
+				if payload == "hit" {
+					*hp -= 10
+					return .Ok(.Some("hp:" + (*hp).ToString()))
+				}
+				.Ok(.Some("echo:" + payload))
 			}
-			.Ok(.Some("echo:" + payload))
-		}
 			onTick: (_) => {
-			if *hp <= 0 {
-				return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "win" })
+				if *hp <= 0 {
+					return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "win" })
+				}
+				.None
 			}
-			.None
-		}
 			onLeave: (_) => {}
 		}
 		core.RoomEngine.New(core.RoomConfig{
@@ -827,18 +827,18 @@ fun TestSceneHostReconnectPreservesNewStream(t: ^testing.Test) {
 		let hooks = core.RoomHooks{
 			onJoin: (pid, _) => { .Ok("snap:" + pid.ToString()) }
 			onInput: (_, _, payload) => {
-			if payload == "finish" {
-				*sealed = true
-				return .Ok(.Some("finishing"))
+				if payload == "finish" {
+					*sealed = true
+					return .Ok(.Some("finishing"))
+				}
+				.Ok(.Some("ack:" + payload))
 			}
-			.Ok(.Some("ack:" + payload))
-		}
 			onTick: (_) => {
-			if *sealed {
-				return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "ok" })
+				if *sealed {
+					return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: "ok" })
+				}
+				.None
 			}
-			.None
-		}
 			onLeave: (_) => {}
 		}
 		core.RoomEngine.New(core.RoomConfig{

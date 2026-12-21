@@ -110,15 +110,15 @@ def Scheduler {
 			sessions: SessionTable.New(cfg.shardId, cfg.maxSessions, cfg.routeTtlMs)
 			health: HealthState.New()
 			mu: Mutex[SchedulerState].New(SchedulerState{
-			started: false
-			draining: false
-			drainReason: ""
-			epoch: 0
-			inFlight: 0
-			mailbox: core.Mailbox.New(cfg.mailboxCapacity, cfg.mailboxMaxKeys + 1, cfg.mailboxPerKey)
-			pending: [:]
-			drainHooks: []
-		})
+				started: false
+				draining: false
+				drainReason: ""
+				epoch: 0
+				inFlight: 0
+				mailbox: core.Mailbox.New(cfg.mailboxCapacity, cfg.mailboxMaxKeys + 1, cfg.mailboxPerKey)
+				pending: [:]
+				drainHooks: []
+			})
 			drainingFlag: box atomic.Bool.New(false)
 			stopLeaseCh: Channel[I64].New(1)
 			idleCh: Channel[I64].New(1)

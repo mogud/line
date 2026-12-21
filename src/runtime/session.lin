@@ -50,11 +50,11 @@ def SessionTable {
 			maxSessions: cap
 			routeTtlMs: ttl
 			mu: Mutex[SessionState].New(SessionState{
-			epoch: 1
-			draining: false
-			nextSeq: 0
-			sessions: [:]
-		})
+				epoch: 1
+				draining: false
+				nextSeq: 0
+				sessions: [:]
+			})
 		}
 	}
 

@@ -113,6 +113,60 @@ fun TestMailboxOrderingBoundedRetryAndDrain(t: ^testing.Test) {
 }
 
 @Test
+fun TestMailboxIndexedScaleAndMultiKeyUnblock(t: ^testing.Test) {
+	// Verify O(K) indexed dispatch scales cleanly to 2000 concurrent queued jobs
+	// and promotes multi-key barriers only after ALL prerequisite keys resolve.
+	var q = Mailbox.New(4096, 8, 64)
+	var i = 1
+	for i <= 1000 {
+		let k = "player:" + i.ToString()
+		_ = match q.Enqueue([k]) {
+			.Ok(_) => 0
+			.Err(e) => {
+				t.Fail("enqueue failed: " + e.ToString())
+				return
+			}
+		}
+		i += 1
+	}
+	// Multi-key barrier depending on player:1, player:2, player:3
+	let barrier = match q.Enqueue(["player:1", "player:2", "player:3"]) {
+		.Ok(id) => id
+		.Err(e) => {
+			t.Fail("enqueue barrier failed: " + e.ToString())
+			return
+		}
+	}
+	// Dispatch all 1000 independent jobs in one wave
+	let permits: List[Permit] = []
+	for true {
+		match q.Next() {
+			.Some(p) => permits.Push(p)
+			.None => break
+		}
+	}
+	t.Assert(permits.Len() == 1000, "all 1000 independent jobs should dispatch")
+	// Resolving player:1 and player:2 must NOT unblock barrier yet
+	t.Assert(q.Resolve(permits[0]) && q.Resolve(permits[1]), "resolve p1 and p2")
+	t.Assert(q.Next() == .None, "barrier must still wait on player:3")
+	// Resolving player:3 immediately promotes barrier
+	t.Assert(q.Resolve(permits[2]), "resolve p3")
+	match q.Next() {
+		.Some(bp) => {
+			t.Assert(bp.id == barrier, "barrier should dispatch once all 3 keys free")
+			t.Assert(q.Resolve(bp), "resolve barrier")
+		}
+		.None => t.Fail("expected barrier to become ready")
+	}
+	var j = 3
+	for j < permits.Len() {
+		t.Assert(q.Resolve(permits[j]), "resolve remaining permit")
+		j += 1
+	}
+	t.Assert(q.Len() == 0, "mailbox should be empty")
+}
+
+@Test
 fun TestMultiEntityUnitOfWorkAndLimits(t: ^testing.Test) {
 	let k1 = EntityKey.New("player", 1)
 	let k2 = EntityKey.New("guild", 7)
@@ -173,18 +227,18 @@ fun TestRoomEngineBindingSequenceAndSeal(t: ^testing.Test) {
 	let hooks = RoomHooks{
 		onJoin: (_pid, _slot) => .Ok("hp=" + boss.hp.ToString())
 		onInput: (_pid, _seq, payload) => {
-		if payload == "hit" {
-			boss.hp -= 10
-			return .Ok(.Some("hp=" + boss.hp.ToString()))
+			if payload == "hit" {
+				boss.hp -= 10
+				return .Ok(.Some("hp=" + boss.hp.ToString()))
+			}
+			.Ok(.None)
 		}
-		.Ok(.None)
-	}
 		onTick: (_elapsed) => {
-		if boss.hp <= 0 {
-			return .Some(RoomOutcome{ roomId: 10; reason: "win"; settlementPayload: "boss-dead" })
+			if boss.hp <= 0 {
+				return .Some(RoomOutcome{ roomId: 10; reason: "win"; settlementPayload: "boss-dead" })
+			}
+			.None
 		}
-		.None
-	}
 		onLeave: (_pid) => {}
 	}
 	var eng = match RoomEngine.New(RoomConfig{

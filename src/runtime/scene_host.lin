@@ -475,22 +475,14 @@ def SceneHost {
 		let roomId = match I64.Parse(metaParts.a) {
 			.Some(v) => v
 			.None => {
-				_ = stream.Send("""
-					err
-					invalid-room
-					invalid roomId
-					""")
+				_ = stream.Send("err\ninvalid-room\ninvalid roomId")
 				return
 			}
 		}
 		let playerId = match I64.Parse(metaParts.b) {
 			.Some(v) => v
 			.None => {
-				_ = stream.Send("""
-					err
-					invalid-player
-					invalid playerId
-					""")
+				_ = stream.Send("err\ninvalid-player\ninvalid playerId")
 				return
 			}
 		}
@@ -506,11 +498,7 @@ def SceneHost {
 		let cmdCh = match *cmdChOpt {
 			.Some(ch) => ch
 			.None => {
-				_ = stream.Send("""
-					err
-					room-not-found
-					room is not active
-					""")
+				_ = stream.Send("err\nroom-not-found\nroom is not active")
 				return
 			}
 		}
@@ -526,20 +514,12 @@ def SceneHost {
 		let ticket = match ticketOpt {
 			.Some(t) => t
 			.None => {
-				_ = stream.Send("""
-					err
-					invalid-ticket
-					scene ticket missing or already used
-					""")
+				_ = stream.Send("err\ninvalid-ticket\nscene ticket missing or already used")
 				return
 			}
 		}
 		if ticket.kind != "scene" || ticket.playerId != playerId || ticket.targetId != roomId {
-			_ = stream.Send("""
-				err
-				ticket-mismatch
-				scene ticket does not match player/room
-				""")
+			_ = stream.Send("err\nticket-mismatch\nscene ticket does not match player/room")
 			return
 		}
 
@@ -547,11 +527,7 @@ def SceneHost {
 		match cmdCh.TrySend(RoomCmd.Bind(playerId, stream, bindReplyCh)) {
 			.Ok => {}
 			_ => {
-				_ = stream.Send("""
-					err
-					room-busy
-					room command queue full
-					""")
+				_ = stream.Send("err\nroom-busy\nroom command queue full")
 				return
 			}
 		}
@@ -580,21 +556,13 @@ def SceneHost {
 			}
 			let parts = ParseThreeLines(msg)
 			if parts.a != "in" {
-				_ = stream.Send("""
-					err
-					invalid-cmd
-					expected 'in' frame
-					""")
+				_ = stream.Send("err\ninvalid-cmd\nexpected 'in' frame")
 				continue
 			}
 			let seq = match I64.Parse(parts.b) {
 				.Some(v) => v
 				.None => {
-					_ = stream.Send("""
-						err
-						invalid-seq
-						invalid sequence number
-						""")
+					_ = stream.Send("err\ninvalid-seq\ninvalid sequence number")
 					continue
 				}
 			}
@@ -602,11 +570,7 @@ def SceneHost {
 			match cmdCh.TrySend(RoomCmd.Input(playerId, bindEpoch, seq, payload)) {
 				.Ok => {}
 				_ => {
-					_ = stream.Send("""
-						err
-						room-busy
-						room command queue full
-						""")
+					_ = stream.Send("err\nroom-busy\nroom command queue full")
 					continue
 				}
 			}

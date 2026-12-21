@@ -167,11 +167,11 @@ def ConnPool {
 		let inner = PoolInner{ idle: idle; closed: false }
 		.Ok(ConnPool{
 			state: box ConnPoolState{
-			clientOpts: clientOpts
-			waitTimeoutMs: cfg.waitTimeoutMs
-			permits: permits
-			mu: Mutex[PoolInner].New(inner)
-		}
+				clientOpts: clientOpts
+				waitTimeoutMs: cfg.waitTimeoutMs
+				permits: permits
+				mu: Mutex[PoolInner].New(inner)
+			}
 		})
 	}
 

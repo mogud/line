@@ -1,8 +1,9 @@
-//! Bounded multi-key FIFO exclusive scheduler queue.
+//! Bounded multi-key FIFO exclusive scheduler queue with O(K) per-key indexing.
 //!
 //! A job is eligible to run only when EVERY one of its keys is at the head of
-//! its respective key queue. Unlike unbounded retry queues, retries are capped
-//! and draining can cancel unstarted jobs cleanly.
+//! its respective key queue. Uses per-key FIFO queues and a ready queue so
+//! `Enqueue`, `Next`, `Retry`, and `Resolve` all avoid O(N) full-queue scans
+//! and O(N) array copies.
 
 pub struct Permit {
 	pub id: I64
@@ -14,7 +15,52 @@ struct Entry {
 	id: I64
 	keys: List[String]
 	running: Bool
+	inReady: Bool
 	attempt: I64
+}
+
+struct KeyQueue {
+	ids: List[I64]
+	head: I64
+}
+
+def KeyQueue {
+	fun New() -> KeyQueue {
+		KeyQueue{ ids: []; head: 0 }
+	}
+
+	fun Len(self) -> I64 {
+		self.ids.Len() - self.head
+	}
+
+	fun Front(self) -> ?I64 {
+		if self.head >= self.ids.Len() { return .None }
+		.Some(self.ids[self.head])
+	}
+
+	fun Push(var self, id: I64) {
+		self.ids.Push(id)
+	}
+
+	fun PopFront(var self) -> ?I64 {
+		if self.head >= self.ids.Len() { return .None }
+		let id = self.ids[self.head]
+		self.head += 1
+		if self.head >= self.ids.Len() {
+			self.ids = []
+			self.head = 0
+		} else if self.head >= 32 && self.head * 2 >= self.ids.Len() {
+			let compacted: List[I64] = []
+			var i = self.head
+			for i < self.ids.Len() {
+				compacted.Push(self.ids[i])
+				i += 1
+			}
+			self.ids = compacted
+			self.head = 0
+		}
+		.Some(id)
+	}
 }
 
 pub struct Mailbox {
@@ -22,8 +68,10 @@ pub struct Mailbox {
 	maxKeys: I64
 	perKey: I64
 	nextId: I64
-	jobs: List[Entry]
-	counts: Map[String, I64]
+	jobs: Map[I64, Entry]
+	keyQueues: Map[String, KeyQueue]
+	ready: List[I64]
+	readyHead: I64
 }
 
 def Mailbox {
@@ -36,13 +84,55 @@ def Mailbox {
 			maxKeys: mk
 			perKey: pk
 			nextId: 0
-			jobs: []
-			counts: [:]
+			jobs: [:]
+			keyQueues: [:]
+			ready: []
+			readyHead: 0
 		}
 	}
 
 	pub fun Len(self) -> I64 {
 		self.jobs.Len()
+	}
+
+	fun IsReady(self, job: Entry) -> Bool {
+		if job.running { return false }
+		for k in job.keys {
+			match self.keyQueues.Get(k) {
+				.Some(kq) => {
+					if kq.Front() != .Some(job.id) { return false }
+				}
+				.None => return false
+			}
+		}
+		true
+	}
+
+	fun PushReady(var self, id: I64) {
+		if let .Some(job) = self.jobs.Get(id) {
+			if !job.inReady && self.IsReady(job) {
+				var updated = job
+				updated.inReady = true
+				self.jobs.Set(id, updated)
+				self.ready.Push(id)
+			}
+		}
+	}
+
+	fun CompactReady(var self) {
+		if self.readyHead >= self.ready.Len() {
+			self.ready = []
+			self.readyHead = 0
+		} else if self.readyHead >= 64 && self.readyHead * 2 >= self.ready.Len() {
+			let compacted: List[I64] = []
+			var i = self.readyHead
+			for i < self.ready.Len() {
+				compacted.Push(self.ready[i])
+				i += 1
+			}
+			self.ready = compacted
+			self.readyHead = 0
+		}
 	}
 
 	pub fun Enqueue(var self, keys: List[String]) -> I64 ! Error {
@@ -52,136 +142,146 @@ def Mailbox {
 		if self.jobs.Len() >= self.capacity {
 			return .Err(Error.Busy("queue-full", "mailbox capacity reached"))
 		}
-		let seen: Set[String] = Set.New()
-		for k in keys {
+		if keys.Len() == 1 {
+			let k = keys[0]
 			if k.Len() == 0 {
 				return .Err(Error.Invalid("empty-key", "mailbox key must not be empty"))
 			}
-			if seen.Has(k) {
-				return .Err(Error.Invalid("duplicate-key", "duplicate key: " + k))
+			let current = match self.keyQueues.Get(k) {
+				.Some(kq) => kq.Len()
+				.None => 0
 			}
-			seen.Add(k)
-			let current = self.counts.Get(k) ?? 0
 			if current >= self.perKey {
 				return .Err(Error.Busy("key-overloaded", "key queue full: " + k))
 			}
+		} else {
+			let seen: Set[String] = Set.New()
+			for k in keys {
+				if k.Len() == 0 {
+					return .Err(Error.Invalid("empty-key", "mailbox key must not be empty"))
+				}
+				if seen.Has(k) {
+					return .Err(Error.Invalid("duplicate-key", "duplicate key: " + k))
+				}
+				seen.Add(k)
+				let current = match self.keyQueues.Get(k) {
+					.Some(kq) => kq.Len()
+					.None => 0
+				}
+				if current >= self.perKey {
+					return .Err(Error.Busy("key-overloaded", "key queue full: " + k))
+				}
+			}
 		}
+
 		self.nextId += 1
 		let id = self.nextId
 		for k in keys {
-			self.counts.Set(k, (self.counts.Get(k) ?? 0) + 1)
+			var kq = self.keyQueues.Get(k) ?? KeyQueue.New()
+			kq.Push(id)
+			self.keyQueues.Set(k, kq)
 		}
-		self.jobs.Push(Entry{
+		self.jobs.Set(id, Entry{
 			id: id
 			keys: keys
 			running: false
+			inReady: false
 			attempt: 0
 		})
+		self.PushReady(id)
 		.Ok(id)
 	}
 
-	/// Returns the next runnable job whose keys are all unblocked by earlier jobs.
+	/// Returns the next runnable job in O(K) without scanning blocked jobs.
 	pub fun Next(var self) -> ?Permit {
-		let blocked: Set[String] = Set.New()
-		var i = 0
-		for i < self.jobs.Len() {
-			var job = self.jobs[i]
-			var clear = !job.running
-			if clear {
-				for k in job.keys {
-					if blocked.Has(k) {
-						clear = false
-						break
-					}
+		for self.readyHead < self.ready.Len() {
+			let id = self.ready[self.readyHead]
+			self.readyHead += 1
+			if let .Some(job) = self.jobs.Get(id) {
+				if !job.running && self.IsReady(job) {
+					var updated = job
+					updated.running = true
+					updated.inReady = false
+					updated.attempt += 1
+					self.jobs.Set(id, updated)
+					self.CompactReady()
+					return .Some(Permit{ id: updated.id; attempt: updated.attempt; keys: updated.keys })
 				}
 			}
-			for k in job.keys {
-				blocked.Add(k)
-			}
-			if clear {
-				job.running = true
-				job.attempt += 1
-				self.jobs[i] = job
-				return .Some(Permit{ id: job.id; attempt: job.attempt; keys: job.keys })
-			}
-			i += 1
 		}
+		self.CompactReady()
 		.None
 	}
 
-	/// Advances attempt for an in-flight job if `attempt < maxAttempts`.
+	/// Advances attempt for an in-flight job in O(1) if `attempt < maxAttempts`.
 	/// Returns `.None` if stale permit or retry budget is exhausted.
 	pub fun Retry(var self, p: Permit, maxAttempts: I64) -> ?Permit {
-		var i = 0
-		for i < self.jobs.Len() {
-			var job = self.jobs[i]
-			if job.id == p.id {
-				if !job.running || job.attempt != p.attempt { return .None }
-				if job.attempt >= maxAttempts { return .None }
-				job.attempt += 1
-				self.jobs[i] = job
-				return .Some(Permit{ id: job.id; attempt: job.attempt; keys: job.keys })
-			}
-			i += 1
+		if let .Some(job) = self.jobs.Get(p.id) {
+			if !job.running || job.attempt != p.attempt { return .None }
+			if job.attempt >= maxAttempts { return .None }
+			var updated = job
+			updated.attempt += 1
+			self.jobs.Set(p.id, updated)
+			return .Some(Permit{ id: updated.id; attempt: updated.attempt; keys: updated.keys })
 		}
 		.None
 	}
 
-	/// Removes a completed or terminally failed job and releases all its keys.
+	/// Removes a completed or terminally failed job in O(K) and promotes newly unblocked heads.
 	pub fun Resolve(var self, p: Permit) -> Bool {
-		var idx = -1
-		var i = 0
-		for i < self.jobs.Len() {
-			let job = self.jobs[i]
-			if job.id == p.id {
-				if !job.running || job.attempt != p.attempt { return false }
-				idx = i
-				break
-			}
-			i += 1
+		let job = match self.jobs.Get(p.id) {
+			.Some(j) => j
+			.None => return false
 		}
-		if idx < 0 { return false }
-		let removed = self.jobs[idx]
-		for k in removed.keys {
-			let next = (self.counts.Get(k) ?? 1) - 1
-			if next <= 0 {
-				_ = self.counts.Delete(k)
-			} else {
-				self.counts.Set(k, next)
+		if !job.running || job.attempt != p.attempt { return false }
+		_ = self.jobs.Delete(p.id)
+
+		let candidates: List[I64] = []
+		for k in job.keys {
+			if let .Some(existing) = self.keyQueues.Get(k) {
+				var kq = existing
+				_ = kq.PopFront()
+				if kq.Len() == 0 {
+					_ = self.keyQueues.Delete(k)
+				} else {
+					if let .Some(nextId) = kq.Front() {
+						candidates.Push(nextId)
+					}
+					self.keyQueues.Set(k, kq)
+				}
 			}
 		}
-		let updated: List[Entry] = []
-		var j = 0
-		for j < self.jobs.Len() {
-			if j != idx {
-				updated.Push(self.jobs[j])
-			}
-			j += 1
+		for cid in candidates {
+			self.PushReady(cid)
 		}
-		self.jobs = updated
 		true
 	}
 
 	/// Cancels all queued (not yet running) jobs during shutdown drain and returns their IDs.
 	pub fun CancelQueued(var self) -> List[I64] {
 		let cancelled: List[I64] = []
-		let kept: List[Entry] = []
-		for job in self.jobs {
+		for id, job in self.jobs {
+			if !job.running {
+				cancelled.Push(id)
+			}
+		}
+		for cid in cancelled {
+			_ = self.jobs.Delete(cid)
+		}
+		// Rebuild keyQueues keeping only in-flight running jobs.
+		let nextQueues: Map[String, KeyQueue] = [:]
+		for id, job in self.jobs {
 			if job.running {
-				kept.Push(job)
-			} else {
-				cancelled.Push(job.id)
 				for k in job.keys {
-					let next = (self.counts.Get(k) ?? 1) - 1
-					if next <= 0 {
-						_ = self.counts.Delete(k)
-					} else {
-						self.counts.Set(k, next)
-					}
+					var kq = nextQueues.Get(k) ?? KeyQueue.New()
+					kq.Push(id)
+					nextQueues.Set(k, kq)
 				}
 			}
 		}
-		self.jobs = kept
+		self.keyQueues = nextQueues
+		self.ready = []
+		self.readyHead = 0
 		cancelled
 	}
 }

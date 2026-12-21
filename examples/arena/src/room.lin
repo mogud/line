@@ -55,49 +55,49 @@ pub fun NewArenaRoom(roomId: I64, guildId: I64, players: List[I64], bossHp: I64,
 
 	let hooks = core.RoomHooks{
 		onJoin: (playerId, slot) => {
-		st.connected.Add(playerId)
-		.Ok(EncodeRoomSnapshot(st, slot))
-	}
+			st.connected.Add(playerId)
+			.Ok(EncodeRoomSnapshot(st, slot))
+		}
 		onInput: (playerId, seq, payload) => {
-		let obj = try ParseJsonObject(payload)
-		let action = try ReqStr(obj, "action")
-		if action != "attack" {
-			return .Err(core.Error.Invalid("unknown-action", "unsupported room action: " + action))
-		}
-		let dmg = try ReqInt(obj, "damage")
-		if dmg <= 0 || dmg > 1000 {
-			return .Err(core.Error.Invalid("invalid-damage", "damage must be in 1..1000"))
-		}
-		if st.bossHp > 0 {
-			st.bossHp -= dmg
-			if st.bossHp < 0 {
-				st.bossHp = 0
+			let obj = try ParseJsonObject(payload)
+			let action = try ReqStr(obj, "action")
+			if action != "attack" {
+				return .Err(core.Error.Invalid("unknown-action", "unsupported room action: " + action))
 			}
+			let dmg = try ReqInt(obj, "damage")
+			if dmg <= 0 || dmg > 1000 {
+				return .Err(core.Error.Invalid("invalid-damage", "damage must be in 1..1000"))
+			}
+			if st.bossHp > 0 {
+				st.bossHp -= dmg
+				if st.bossHp < 0 {
+					st.bossHp = 0
+				}
+			}
+			let prev = st.damageByPlayer.Get(playerId) ?? 0
+			st.damageByPlayer.Set(playerId, prev + dmg)
+			.Ok(.Some(EncodeAttackAck(st, playerId, seq, dmg)))
 		}
-		let prev = st.damageByPlayer.Get(playerId) ?? 0
-		st.damageByPlayer.Set(playerId, prev + dmg)
-		.Ok(.Some(EncodeAttackAck(st, playerId, seq, dmg)))
-	}
 		onTick: (_elapsedMs) => {
-		if st.bossHp <= 0 {
-			let settlement = EncodeSettlement(SettlementPayload{
-				matchId: st.roomId
-				guildId: st.guildId
-				players: CloneIntList(st.players)
-				rewardGold: st.rewardGold
-				reason: "boss_defeated"
-			})
-			return .Some(core.RoomOutcome{
-				roomId: st.roomId
-				reason: "boss_defeated"
-				settlementPayload: settlement
-			})
+			if st.bossHp <= 0 {
+				let settlement = EncodeSettlement(SettlementPayload{
+					matchId: st.roomId
+					guildId: st.guildId
+					players: CloneIntList(st.players)
+					rewardGold: st.rewardGold
+					reason: "boss_defeated"
+				})
+				return .Some(core.RoomOutcome{
+					roomId: st.roomId
+					reason: "boss_defeated"
+					settlementPayload: settlement
+				})
+			}
+			.None
 		}
-		.None
-	}
 		onLeave: (playerId) => {
-		_ = st.connected.Delete(playerId)
-	}
+			_ = st.connected.Delete(playerId)
+		}
 	}
 
 	core.RoomEngine.New(core.RoomConfig{

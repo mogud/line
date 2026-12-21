@@ -112,26 +112,26 @@ pub fun PlayerCodec() -> core.EntityCodec[Player] {
 	core.EntityCodec[Player]{
 		kind: KIND_PLAYER
 		encode: (p) => {
-		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(p.id) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(p.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(p.tickets) }, json.JsonEntry{ key: "wins"; val: box json.JsonValue.Int(p.wins) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(p.guildId) }])
-		.Ok(obj.Stringify())
-	}
+			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(p.id) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(p.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(p.tickets) }, json.JsonEntry{ key: "wins"; val: box json.JsonValue.Int(p.wins) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(p.guildId) }])
+			.Ok(obj.Stringify())
+		}
 		decode: (raw) => {
-		let obj = try ParseJsonObject(raw)
-		.Ok(Player{
-			id: try ReqInt(obj, "id")
-			gold: try ReqInt(obj, "gold")
-			tickets: try ReqInt(obj, "tickets")
-			wins: try ReqInt(obj, "wins")
-			guildId: try ReqInt(obj, "guildId")
-		})
-	}
+			let obj = try ParseJsonObject(raw)
+			.Ok(Player{
+				id: try ReqInt(obj, "id")
+				gold: try ReqInt(obj, "gold")
+				tickets: try ReqInt(obj, "tickets")
+				wins: try ReqInt(obj, "wins")
+				guildId: try ReqInt(obj, "guildId")
+			})
+		}
 		clone: (p) => Player{
-		id: p.id
-		gold: p.gold
-		tickets: p.tickets
-		wins: p.wins
-		guildId: p.guildId
-	}
+			id: p.id
+			gold: p.gold
+			tickets: p.tickets
+			wins: p.wins
+			guildId: p.guildId
+		}
 	}
 }
 
@@ -139,26 +139,26 @@ pub fun GuildCodec() -> core.EntityCodec[Guild] {
 	core.EntityCodec[Guild]{
 		kind: KIND_GUILD
 		encode: (g) => {
-		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(g.id) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(g.name) }, json.JsonEntry{ key: "treasury"; val: box json.JsonValue.Int(g.treasury) }, json.JsonEntry{ key: "matchesStarted"; val: box json.JsonValue.Int(g.matchesStarted) }, json.JsonEntry{ key: "bossKills"; val: box json.JsonValue.Int(g.bossKills) }])
-		.Ok(obj.Stringify())
-	}
+			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(g.id) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(g.name) }, json.JsonEntry{ key: "treasury"; val: box json.JsonValue.Int(g.treasury) }, json.JsonEntry{ key: "matchesStarted"; val: box json.JsonValue.Int(g.matchesStarted) }, json.JsonEntry{ key: "bossKills"; val: box json.JsonValue.Int(g.bossKills) }])
+			.Ok(obj.Stringify())
+		}
 		decode: (raw) => {
-		let obj = try ParseJsonObject(raw)
-		.Ok(Guild{
-			id: try ReqInt(obj, "id")
-			name: try ReqStr(obj, "name")
-			treasury: try ReqInt(obj, "treasury")
-			matchesStarted: try ReqInt(obj, "matchesStarted")
-			bossKills: try ReqInt(obj, "bossKills")
-		})
-	}
+			let obj = try ParseJsonObject(raw)
+			.Ok(Guild{
+				id: try ReqInt(obj, "id")
+				name: try ReqStr(obj, "name")
+				treasury: try ReqInt(obj, "treasury")
+				matchesStarted: try ReqInt(obj, "matchesStarted")
+				bossKills: try ReqInt(obj, "bossKills")
+			})
+		}
 		clone: (g) => Guild{
-		id: g.id
-		name: g.name
-		treasury: g.treasury
-		matchesStarted: g.matchesStarted
-		bossKills: g.bossKills
-	}
+			id: g.id
+			name: g.name
+			treasury: g.treasury
+			matchesStarted: g.matchesStarted
+			bossKills: g.bossKills
+		}
 	}
 }
 
@@ -166,26 +166,26 @@ pub fun MatchRecordCodec() -> core.EntityCodec[MatchRecord] {
 	core.EntityCodec[MatchRecord]{
 		kind: KIND_MATCH
 		encode: (m) => {
-		let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(m.id) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(m.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(m.players) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str(m.status) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(m.rewardGold) }])
-		.Ok(obj.Stringify())
-	}
+			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(m.id) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(m.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(m.players) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str(m.status) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(m.rewardGold) }])
+			.Ok(obj.Stringify())
+		}
 		decode: (raw) => {
-		let obj = try ParseJsonObject(raw)
-		.Ok(MatchRecord{
-			id: try ReqInt(obj, "id")
-			guildId: try ReqInt(obj, "guildId")
-			players: try ReqIntList(obj, "players")
-			status: try ReqStr(obj, "status")
-			rewardGold: try ReqInt(obj, "rewardGold")
-		})
-	}
+			let obj = try ParseJsonObject(raw)
+			.Ok(MatchRecord{
+				id: try ReqInt(obj, "id")
+				guildId: try ReqInt(obj, "guildId")
+				players: try ReqIntList(obj, "players")
+				status: try ReqStr(obj, "status")
+				rewardGold: try ReqInt(obj, "rewardGold")
+			})
+		}
 		clone: (m) => MatchRecord{
-		id: m.id
-		guildId: m.guildId
-		players: CloneIntList(m.players)
-		status: m.status
-		rewardGold: m.rewardGold
-	}
+			id: m.id
+			guildId: m.guildId
+			players: CloneIntList(m.players)
+			status: m.status
+			rewardGold: m.rewardGold
+		}
 	}
 }
 
