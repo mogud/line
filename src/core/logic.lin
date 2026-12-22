@@ -7,6 +7,7 @@ pub type ParticipantResolver = (I64, String) -> List[EntityKey] ! Error
 pub type CommandHandler = (^TxContext, I64, String) -> String ! Error
 pub type EventHandler = (^TxContext, I64, String) -> Unit ! Error
 pub type QueryHandler = (^TxContext, I64, String) -> String ! Error
+pub type ActionHandler = (I64, String) -> String ! Error
 
 pub struct CommandSpec {
 	pub name: String
@@ -26,15 +27,28 @@ pub struct QuerySpec {
 	pub handle: QueryHandler
 }
 
+/// Ephemeral non-transactional out-of-game action (e.g. chat, party, matchmaking)
+/// executed directly on `LogicWorker` without Scheduler mailbox or Store transactions.
+pub struct ActionSpec {
+	pub name: String
+	pub handle: ActionHandler
+}
+
 pub struct LogicRegistry {
 	commands: Map[String, CommandSpec]
 	events: Map[String, EventSpec]
 	queries: Map[String, QuerySpec]
+	actions: Map[String, ActionSpec]
 }
 
 def LogicRegistry {
 	pub fun New() -> LogicRegistry {
-		LogicRegistry{ commands: [:]; events: [:]; queries: [:] }
+		LogicRegistry{
+			commands: [:]
+			events: [:]
+			queries: [:]
+			actions: [:]
+		}
 	}
 
 	pub fun RegisterCommand(var self, spec: CommandSpec) -> Unit ! Error {
@@ -82,12 +96,28 @@ def LogicRegistry {
 		self.queries.Get(name)
 	}
 
+	pub fun RegisterAction(var self, spec: ActionSpec) -> Unit ! Error {
+		if spec.name.Len() == 0 {
+			return .Err(Error.Invalid("action-name", "action name must not be empty"))
+		}
+		if let .Some(_) = self.actions.Get(spec.name) {
+			return .Err(Error.Invalid("duplicate-action", "action already registered: " + spec.name))
+		}
+		self.actions.Set(spec.name, spec)
+		.Ok(.())
+	}
+
+	pub fun LookupAction(self, name: String) -> ?ActionSpec {
+		self.actions.Get(name)
+	}
+
 	pub fun ResolveQueryKeys(self, name: String, actorId: I64, payload: String) -> List[EntityKey] ! Error {
 		let spec = match self.queries.Get(name) {
 			.Some(s) => s
 			.None => return .Err(Error.Invalid("unknown-query", "unregistered query: " + name))
 		}
 		let raw = try spec.participants(actorId, payload)
+		if raw.Len() == 0 { return .Ok([]) }
 		ValidateParticipants(raw)
 	}
 

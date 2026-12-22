@@ -51,6 +51,7 @@ pub struct Scheduler {
 	pub sessions: SessionTable
 	pub health: HealthState
 	mu: Mutex[SchedulerState]
+	onDisconnect: Mutex[?DisconnectCallback]
 	drainingFlag: ^atomic.Bool
 	stopLeaseCh: Channel[I64]
 	idleCh: Channel[I64]
@@ -119,6 +120,7 @@ def Scheduler {
 				pending: [:]
 				drainHooks: []
 			})
+			onDisconnect: Mutex[?DisconnectCallback].New(Option[DisconnectCallback].None)
 			drainingFlag: box atomic.Bool.New(false)
 			stopLeaseCh: Channel[I64].New(1)
 			idleCh: Channel[I64].New(1)
@@ -151,6 +153,48 @@ def Scheduler {
 
 	pub fun IsDraining(self) -> Bool {
 		(*self.drainingFlag).Load()
+	}
+
+	/// Pushes an async `core.Frame` to an online player without holding any Scheduler
+	/// or SessionTable lock during network I/O. Returns `true` if delivered.
+	pub fun PushToPlayer(self, playerId: I64, frame: core.Frame) -> Bool {
+		self.sessions.PushToPlayer(playerId, frame)
+	}
+
+	/// Pushes an async `core.Frame` to multiple online players without holding any
+	/// lock during network I/O. Returns the number of players delivered to.
+	pub fun PushToPlayers(self, playerIds: List[I64], frame: core.Frame) -> I64 {
+		self.sessions.PushToPlayers(playerIds, frame)
+	}
+
+	/// Returns the list of currently online player IDs on this shard.
+	pub fun OnlinePlayerIds(self) -> List[I64] {
+		self.sessions.OnlinePlayerIds()
+	}
+
+	/// Registers a lifecycle callback invoked with `(shardId, playerId)` when an
+	/// active player session disconnects (never fired for superseded stale connections).
+	pub fun SetOnDisconnect(self, cb: DisconnectCallback) {
+		self.onDisconnect.With((slot) => {
+			*slot = Option[DisconnectCallback].Some(cb)
+		})
+	}
+
+	/// Unregisters the active push callback for `(playerId, sessionId)`.
+	/// If `sessionId` matched the active session and was removed, invokes the
+	/// registered `DisconnectCallback(shardId, playerId)` strictly outside any lock.
+	pub fun UnregisterPush(self, playerId: I64, sessionId: I64) -> Bool {
+		let removed = self.sessions.UnregisterPush(playerId, sessionId)
+		if removed {
+			let cbOpt = box Option[DisconnectCallback].None
+			self.onDisconnect.With((slot) => {
+				*cbOpt = *slot
+			})
+			if let .Some(cb) = *cbOpt {
+				cb(self.cfg.shardId, playerId)
+			}
+		}
+		removed
 	}
 
 	/// Acquires the shard lease, claims the next unconditional fencing epoch in

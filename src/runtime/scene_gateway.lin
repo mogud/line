@@ -22,6 +22,40 @@ struct GatewayLinkPool {
 	links: Map[String, transport.Link]
 }
 
+struct ActiveUpstream {
+	roomId: I64
+	stream: transport.Stream
+	gen: I64
+	handoffing: Bool
+	closed: Bool
+}
+
+struct HandoffTarget {
+	hostAddr: String
+	roomId: I64
+	playerStr: String
+	token: String
+}
+
+fun ParseHandoffBody(body: String) -> ?HandoffTarget {
+	let p1 = SplitFirstLine(body)
+	if p1.head.Len() == 0 || p1.tail.Len() == 0 { return .None }
+	let rest = ParseThreeLines(p1.tail)
+	if rest.a.Len() == 0 || rest.b.Len() == 0 || rest.c.Len() == 0 { return .None }
+	match I64.Parse(rest.a) {
+		.Some(rid) => {
+			if rid <= 0 { return .None }
+			.Some(HandoffTarget{
+				hostAddr: p1.head
+				roomId: rid
+				playerStr: rest.b
+				token: rest.c
+			})
+		}
+		.None => .None
+	}
+}
+
 /// Stateless SceneGateway (K8s Deployment role).
 pub struct SceneGateway {
 	pub cfg: GatewayConfig
@@ -142,37 +176,122 @@ def SceneGateway {
 		}
 
 		let meta = enterFrame.id.ToString() + "\n" + playerStr + "\n" + token
-		let stream = match link.OpenStream(meta) {
+		let initialStream = match link.OpenStream(meta) {
 			.Ok(s) => s
 			.Err(e) => {
 				_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: enterFrame.id; body: FormatErrorBody(e) })
 				return
 			}
 		}
+
+		let upstreamMu = Mutex[ActiveUpstream].New(ActiveUpstream{
+			roomId: enterFrame.id
+			stream: initialStream
+			gen: 0
+			handoffing: false
+			closed: false
+		})
 		defer {
-			stream.Close()
+			let toClose = box Option[transport.Stream].None
+			upstreamMu.With((u) => {
+				if !u.closed {
+					u.closed = true
+					*toClose = .Some(u.stream)
+				}
+			})
+			if let .Some(s) = *toClose {
+				s.Close()
+			}
 		}
 
-		let done = Channel[I64].New(2)
-		// Downstream pump: SceneHost stream -> Client TCP Conn.
+		let downDone = Channel[I64].New(1)
+		let upDone = Channel[I64].New(1)
+		// Downstream pump: SceneHost stream -> Client TCP Conn (handles seamless cross-host handoff).
 		_ = spawn {
+			var curStream = initialStream
+			var curRoomId = enterFrame.id
 			var sentSealed = false
 			defer {
-				// Give the client socket a brief window to read a terminal "sealed"
-				// frame before closing (prevents Windows Winsock RST races on loopback).
+				// Give the client socket time to drain a terminal "sealed" frame before
+				// closing (prevents Windows Winsock RST races under heavy concurrency),
+				// exiting immediately as soon as the client closes its end.
 				if sentSealed && !(*self.stopping).Load() {
-					time.SleepMillis(50)
+					var waited: I64 = 0
+					for waited < 500 && !(*self.stopping).Load() {
+						let doneByClient = box false
+						upstreamMu.With((u) => {
+							*doneByClient = u.closed
+						})
+						if *doneByClient { break }
+						time.SleepMillis(10)
+						waited += 10
+					}
 				}
 				clientConn.Close()
-				_ = done.TrySend(1)
+				_ = downDone.TrySend(1)
 			}
 			for !(*self.stopping).Load() {
-				let msg = match stream.Recv() {
+				let msg = match curStream.Recv() {
 					.Ok(m) => m
 					.Err(_) => return
 				}
 				let pair = SplitFirstLine(msg)
-				if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: pair.head; id: enterFrame.id; body: pair.tail }) {
+				if pair.head == "handoff" {
+					// Mark handoffing BEFORE dialing so concurrent client "in" frames
+					// hitting the closed oldStream are dropped instead of tearing down clientConn.
+					upstreamMu.With((u) => {
+						if !u.closed {
+							u.handoffing = true
+						}
+					})
+					let target = match ParseHandoffBody(pair.tail) {
+						.Some(t) => t
+						.None => {
+							_ = clientConn.WriteFrame(core.Frame{
+								kind: "err"
+								id: curRoomId
+								body: "invalid:handoff:malformed handoff payload"
+							})
+							return
+						}
+					}
+					let nextLink = match self.getOrDialLink(target.hostAddr) {
+						.Ok(l) => l
+						.Err(e) => {
+							_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: curRoomId; body: FormatErrorBody(e) })
+							return
+						}
+					}
+					let nextMeta = target.roomId.ToString() + "\n" + target.playerStr + "\n" + target.token
+					let nextStream = match nextLink.OpenStream(nextMeta) {
+						.Ok(s) => s
+						.Err(e) => {
+							_ = clientConn.WriteFrame(core.Frame{ kind: "err"; id: curRoomId; body: FormatErrorBody(e) })
+							return
+						}
+					}
+					let clientClosed = box false
+					upstreamMu.With((u) => {
+						if u.closed {
+							*clientClosed = true
+							return
+						}
+						u.roomId = target.roomId
+						u.stream = nextStream
+						u.gen += 1
+						u.handoffing = false
+					})
+					if *clientClosed {
+						nextStream.Close()
+						return
+					}
+					let oldStream = curStream
+					curStream = nextStream
+					curRoomId = target.roomId
+					oldStream.Close()
+					continue
+				}
+				if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: pair.head; id: curRoomId; body: pair.tail }) {
 					return
 				}
 				if pair.head == "sealed" {
@@ -181,11 +300,24 @@ def SceneGateway {
 			}
 		}
 
-		// Upstream pump: Client TCP Conn -> SceneHost stream.
+		// Upstream pump: Client TCP Conn -> active SceneHost stream.
 		_ = spawn {
+			var streamClosedByRemote = false
 			defer {
-				stream.Close()
-				_ = done.TrySend(1)
+				if !streamClosedByRemote {
+					// Client disconnected: close active stream so downstream pump exits cleanly.
+					let toClose = box Option[transport.Stream].None
+					upstreamMu.With((u) => {
+						if !u.closed {
+							u.closed = true
+							*toClose = .Some(u.stream)
+						}
+					})
+					if let .Some(s) = *toClose {
+						s.Close()
+					}
+				}
+				_ = upDone.TrySend(1)
 			}
 			for !(*self.stopping).Load() {
 				let f = match clientConn.ReadFrame() {
@@ -193,8 +325,41 @@ def SceneGateway {
 					.Err(_) => return
 				}
 				if f.kind == "in" {
-					if let .Err(_) = stream.Send("in\n" + f.id.ToString() + "\n" + f.body) {
-						return
+					let curOpt = box Option[transport.Stream].None
+					let grabbedGen = box 0
+					let isHandoffing = box false
+					let isClosed = box false
+					upstreamMu.With((u) => {
+						if u.closed {
+							*isClosed = true
+							return
+						}
+						if u.handoffing {
+							*isHandoffing = true
+							return
+						}
+						*curOpt = .Some(u.stream)
+						*grabbedGen = u.gen
+					})
+					if *isClosed { return }
+					if *isHandoffing { continue }
+					match *curOpt {
+						.Some(s) => {
+							if let .Err(_) = s.Send("in\n" + f.id.ToString() + "\n" + f.body) {
+								let swapped = box false
+								upstreamMu.With((u) => {
+									if !u.closed && (u.handoffing || u.gen != *grabbedGen) {
+										*swapped = true
+									}
+								})
+								if *swapped { continue }
+								// Remote SceneHost closed the stream (e.g. room sealed); let
+								// downstream pump finish draining terminal frames before closing clientConn.
+								streamClosedByRemote = true
+								return
+							}
+						}
+						.None => return
 					}
 				} else if f.kind == "ping" {
 					if let .Err(_) = clientConn.WriteFrame(core.Frame{ kind: "pong"; id: f.id; body: f.body }) {
@@ -210,10 +375,21 @@ def SceneGateway {
 			}
 		}
 
-		_ = <-done
+		// Wait for downstream pump FIRST so terminal "sealed" frames are always delivered
+		// before closing clientConn and joining the upstream pump.
+		_ = <-downDone
 		clientConn.Close()
-		stream.Close()
-		_ = <-done
+		let finalClose = box Option[transport.Stream].None
+		upstreamMu.With((u) => {
+			if !u.closed {
+				u.closed = true
+				*finalClose = .Some(u.stream)
+			}
+		})
+		if let .Some(s) = *finalClose {
+			s.Close()
+		}
+		_ = <-upDone
 	}
 
 	/// Flips readiness false, closes client listener & connections, and tears down all mux links.

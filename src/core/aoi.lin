@@ -1,0 +1,288 @@
+//! Generic, zero-business 2D grid Area-of-Interest (AOI) index.
+//!
+//! Designed for single-goroutine `RoomEngine` ownership (allocation-conscious,
+//! deterministic sorted diffs, automatic empty-cell cleanup, and proper floor
+//! division for negative coordinates).
+
+pub struct AoiDiff {
+	pub entered: List[I64]
+	pub left: List[I64]
+	pub stay: List[I64]
+}
+
+struct AoiEntity {
+	x: I64
+	y: I64
+	cx: I64
+	cy: I64
+}
+
+/// 2D uniform grid AOI supporting configurable `cellSize` and `radiusCells`
+/// (default `radiusCells = 1` for a 3x3 nine-grid neighborhood).
+pub struct AoiGrid {
+	cellSize: I64
+	radiusCells: I64
+	entities: Map[I64, AoiEntity]
+	cells: Map[I64, List[I64]]
+}
+
+/// Mathematical floor division so negative coordinates map to uniform-width cells
+/// (e.g. with `d = 10`: `-10..-1 -> -1`, `0..9 -> 0`, `10..19 -> 1`).
+fun FloorDiv(v: I64, d: I64) -> I64 {
+	let q = v / d
+	let r = v % d
+	if r < 0 { return q - 1 }
+	q
+}
+
+fun AbsI64(v: I64) -> I64 {
+	if v < 0 {
+		-v
+	} else {
+		v
+	}
+}
+
+fun InRange(tx: I64, ty: I64, cx: I64, cy: I64, r: I64) -> Bool {
+	AbsI64(tx - cx) <= r && AbsI64(ty - cy) <= r
+}
+
+/// Packs signed 32-bit cell coordinates `(cx, cy)` into a single `I64` map key
+/// with zero heap/string allocation.
+fun CellKey(cx: I64, cy: I64) -> I64 {
+	let ux = cx as U64 & 0xFFFFFFFF as U64
+	let uy = cy as U64 & 0xFFFFFFFF as U64
+	(ux << 32 as U64 | uy) as I64
+}
+
+def AoiGrid {
+	/// Creates a 2D AOI grid with `cellSize` (clamped to `>= 1`) and default `radiusCells = 1` (3x3).
+	pub fun New(cellSize: I64) -> AoiGrid {
+		AoiGrid.NewWithRadius(cellSize, 1)
+	}
+
+	/// Creates a 2D AOI grid with explicit `cellSize` (`>= 1`) and `radiusCells` (`>= 0`).
+	pub fun NewWithRadius(cellSize: I64, radiusCells: I64) -> AoiGrid {
+		let cs = if cellSize <= 0 { 1 } else { cellSize }
+		let rc = if radiusCells < 0 { 0 } else { radiusCells }
+		AoiGrid{
+			cellSize: cs
+			radiusCells: rc
+			entities: Map[I64, AoiEntity].New()
+			cells: Map[I64, List[I64]].New()
+		}
+	}
+
+	pub fun CellSize(self) -> I64 {
+		self.cellSize
+	}
+
+	pub fun RadiusCells(self) -> I64 {
+		self.radiusCells
+	}
+
+	pub fun Count(self) -> I64 {
+		self.entities.Len()
+	}
+
+	/// Returns the number of currently non-empty cells in the grid.
+	pub fun CellCount(self) -> I64 {
+		self.cells.Len()
+	}
+
+	pub fun Has(self, id: I64) -> Bool {
+		self.entities.Has(id)
+	}
+
+	fun AddToCell(var self, cx: I64, cy: I64, id: I64) {
+		let key = CellKey(cx, cy)
+		match self.cells.Get(key) {
+			.Some(list) => {
+				var bucket = list
+				bucket.Push(id)
+				self.cells.Set(key, bucket)
+			}
+			.None => {
+				let bucket: List[I64] = [id]
+				self.cells.Set(key, bucket)
+			}
+		}
+	}
+
+	fun RemoveFromCell(var self, cx: I64, cy: I64, id: I64) {
+		let key = CellKey(cx, cy)
+		match self.cells.Get(key) {
+			.None => return
+			.Some(list) => {
+				var bucket = list
+				let n = bucket.Len()
+				var idx = -1
+				var i = 0
+				for i < n {
+					if bucket[i] == id {
+						idx = i
+						break
+					}
+					i += 1
+				}
+				if idx < 0 { return }
+				let last = n - 1
+				if idx != last {
+					bucket.Swap(idx, last)
+				}
+				_ = bucket.Pop()
+				if bucket.Len() == 0 {
+					_ = self.cells.Delete(key)
+				} else {
+					self.cells.Set(key, bucket)
+				}
+			}
+		}
+	}
+
+	fun AppendCellEntities(self, cx: I64, cy: I64, excludeId: I64, hasExclude: Bool, out: List[I64]) {
+		let key = CellKey(cx, cy)
+		if let .Some(bucket) = self.cells.Get(key) {
+			var list = out
+			for eid in bucket {
+				if !hasExclude || eid != excludeId {
+					list.Push(eid)
+				}
+			}
+		}
+	}
+
+	fun CollectAroundCell(self, cx: I64, cy: I64, excludeId: I64, hasExclude: Bool) -> List[I64] {
+		var out: List[I64] = []
+		let r = self.radiusCells
+		var dx = -r
+		for dx <= r {
+			var dy = -r
+			for dy <= r {
+				self.AppendCellEntities(cx + dx, cy + dy, excludeId, hasExclude, out)
+				dy += 1
+			}
+			dx += 1
+		}
+		out.Sort()
+		out
+	}
+
+	/// Inserts entity `id` at `(x, y)` and returns neighbors visible to it in `entered`.
+	/// If `id` is already present in the grid, delegates cleanly to `Move`.
+	pub fun Enter(var self, id: I64, x: I64, y: I64) -> AoiDiff {
+		if self.entities.Has(id) { return self.Move(id, x, y) }
+		let cx = FloorDiv(x, self.cellSize)
+		let cy = FloorDiv(y, self.cellSize)
+		self.entities.Set(id, AoiEntity{
+			x: x
+			y: y
+			cx: cx
+			cy: cy
+		})
+		self.AddToCell(cx, cy, id)
+		let entered = self.CollectAroundCell(cx, cy, id, true)
+		AoiDiff{ entered: entered; left: []; stay: [] }
+	}
+
+	/// Updates entity `id` to `(x, y)` and computes the exact `(entered, left, stay)` neighbor diff.
+	/// If `id` is not yet in the grid, inserts it via `Enter`.
+	pub fun Move(var self, id: I64, x: I64, y: I64) -> AoiDiff {
+		let old = match self.entities.Get(id) {
+			.Some(e) => e
+			.None => return self.Enter(id, x, y)
+		}
+		let newCx = FloorDiv(x, self.cellSize)
+		let newCy = FloorDiv(y, self.cellSize)
+
+		// Fast path: entity stays within the same grid cell.
+		if newCx == old.cx && newCy == old.cy {
+			self.entities.Set(id, AoiEntity{
+				x: x
+				y: y
+				cx: newCx
+				cy: newCy
+			})
+			let stay = self.CollectAroundCell(newCx, newCy, id, true)
+			return AoiDiff{ entered: []; left: []; stay: stay }
+		}
+
+		// Cross-cell move: relocate entity and partition old/new neighborhoods without Set allocations.
+		self.RemoveFromCell(old.cx, old.cy, id)
+		self.AddToCell(newCx, newCy, id)
+		self.entities.Set(id, AoiEntity{
+			x: x
+			y: y
+			cx: newCx
+			cy: newCy
+		})
+
+		var entered: List[I64] = []
+		var left: List[I64] = []
+		var stay: List[I64] = []
+		let r = self.radiusCells
+
+		var dx = -r
+		for dx <= r {
+			var dy = -r
+			for dy <= r {
+				let tx = old.cx + dx
+				let ty = old.cy + dy
+				if InRange(tx, ty, newCx, newCy, r) {
+					self.AppendCellEntities(tx, ty, id, true, stay)
+				} else {
+					self.AppendCellEntities(tx, ty, id, true, left)
+				}
+				dy += 1
+			}
+			dx += 1
+		}
+
+		var ndx = -r
+		for ndx <= r {
+			var ndy = -r
+			for ndy <= r {
+				let tx = newCx + ndx
+				let ty = newCy + ndy
+				if !InRange(tx, ty, old.cx, old.cy, r) {
+					self.AppendCellEntities(tx, ty, id, true, entered)
+				}
+				ndy += 1
+			}
+			ndx += 1
+		}
+
+		entered.Sort()
+		left.Sort()
+		stay.Sort()
+		AoiDiff{ entered: entered; left: left; stay: stay }
+	}
+
+	/// Removes entity `id` from the grid, cleans up its cell if empty,
+	/// and returns the sorted list of previous neighbors that saw `id` leave.
+	pub fun Leave(var self, id: I64) -> List[I64] {
+		let old = match self.entities.Get(id) {
+			.Some(e) => e
+			.None => return []
+		}
+		_ = self.entities.Delete(id)
+		self.RemoveFromCell(old.cx, old.cy, id)
+		self.CollectAroundCell(old.cx, old.cy, id, true)
+	}
+
+	/// Returns all other entity IDs in the `(2*radius+1)x(2*radius+1)` neighborhood around `id`.
+	pub fun Neighbors(self, id: I64) -> List[I64] {
+		let cur = match self.entities.Get(id) {
+			.Some(e) => e
+			.None => return []
+		}
+		self.CollectAroundCell(cur.cx, cur.cy, id, true)
+	}
+
+	/// Returns all entity IDs in the `(2*radius+1)x(2*radius+1)` neighborhood around world `(x, y)`.
+	pub fun QueryArea(self, x: I64, y: I64) -> List[I64] {
+		let cx = FloorDiv(x, self.cellSize)
+		let cy = FloorDiv(y, self.cellSize)
+		self.CollectAroundCell(cx, cy, 0, false)
+	}
+}

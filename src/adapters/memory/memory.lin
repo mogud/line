@@ -32,8 +32,8 @@ pub struct MemoryStore {
 	mu: Mutex[StoreState]
 }
 
-fun ReceiptKey(actorId: I64, requestId: I64) -> String {
-	actorId.ToString() + ":" + requestId.ToString()
+fun ReceiptKey(shardId: I64, actorId: I64, requestId: I64) -> String {
+	shardId.ToString() + ":" + actorId.ToString() + ":" + requestId.ToString()
 }
 
 fun CopyPlayerEvents(src: List[core.PlayerEvent]) -> List[core.PlayerEvent] {
@@ -72,7 +72,7 @@ def MemoryStore {
 	}
 
 	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
-		let rKey = ReceiptKey(intent.actorId, intent.requestId)
+		let rKey = ReceiptKey(intent.shardId, intent.actorId, intent.requestId)
 
 		// Phase 1: check fence, check receipt replay, and load entity snapshots under lock.
 		let preErr = box Option[core.Error].None

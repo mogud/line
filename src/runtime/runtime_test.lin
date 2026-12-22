@@ -58,7 +58,7 @@ fun NewStubStore() -> StubStoreHandle {
 			let result = box Option[TxResult].None
 			let err = box Option[core.Error].None
 			let loadedSnaps = box Option[List[core.Snapshot]].None
-			let rkey = intent.actorId.ToString() + ":" + intent.requestId.ToString()
+			let rkey = intent.shardId.ToString() + ":" + intent.actorId.ToString() + ":" + intent.requestId.ToString()
 			mu.With((st) => {
 				st.txCalls += 1
 				if st.forceFenced {
@@ -1267,4 +1267,611 @@ fun TestProbeServerHealthAndReadiness(t: ^testing.Test) {
 		.Ok(r) => t.Assert(r.StartsWith("HTTP/1.1 503 Service Unavailable"), "expected 503 on /readyz when dead, got: " + r)
 		.Err(e) => t.Fail(e.ToString())
 	}
+}
+
+@Test
+fun TestOutOfGameServerPushAndStaleDisconnect(t: ^testing.Test) {
+	let sh = NewStubStore()
+	let ch = NewStubCoord()
+	var reg = core.LogicRegistry.New()
+
+	match reg.RegisterCommand(core.CommandSpec{
+		name: "ping_cmd"
+		participants: (actorId, _) => { .Ok([core.EntityKey.New("player", actorId)]) }
+		handle: (_, _, payload) => { .Ok("cmd:" + payload) }
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match reg.RegisterQuery(core.QuerySpec{
+		name: "ping_qry"
+		participants: (actorId, _) => { .Ok([core.EntityKey.New("player", actorId)]) }
+		handle: (_, _, payload) => { .Ok("qry:" + payload) }
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	var scfg = SchedulerConfig.Default()
+	scfg.leaseTtlMs = 2000
+	scfg.leaseRenewMs = 500
+	let worker = LogicWorker.New(reg, sh.store)
+	let sched = match Scheduler.New(scfg, ch.coord, sh.store, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sched.Drain("test-done")
+	}
+
+	var gwCfg = GatewayConfig.Default(0)
+	gwCfg.net.bindHost = "127.0.0.1"
+	gwCfg.net.bindPort = 0
+	let gw = match LogicGateway.StartLocalWithWorker(gwCfg, ch.coord, sched, worker) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		gw.Drain()
+	}
+
+	let c1 = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c1.Close()
+	}
+
+	let c2 = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c2.Close()
+	}
+
+	// Login player 1 on c1 and player 2 on c2.
+	_ = c1.WriteFrame(core.Frame{ kind: "login"; id: 1; body: "" })
+	match c1.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "c1 login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	_ = c2.WriteFrame(core.Frame{ kind: "login"; id: 2; body: "" })
+	match c2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "c2 login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Concurrently push 10 frames to player 1 + broadcast to [1, 2, 999] while c1 sends cmd + query.
+	let pushDone = Channel[I64].New(2)
+	_ = spawn {
+		var i: I64 = 1
+		for i <= 10 {
+			let delivered = sched.PushToPlayer(1, core.Frame{ kind: "push.chat"; id: i; body: "msg-" + i.ToString() })
+			t.Assert(delivered, "PushToPlayer(1) must succeed")
+			i += 1
+		}
+		_ = pushDone.TrySend(1)
+	}
+	_ = spawn {
+		let cnt = sched.PushToPlayers([1, 2, 999], core.Frame{ kind: "push.world"; id: 77; body: "broadcast" })
+		t.Assert(cnt == 2, "PushToPlayers should deliver to 2 online players")
+		_ = pushDone.TrySend(1)
+	}
+
+	_ = c1.WriteFrame(core.Frame{ kind: "cmd"; id: 101; body: "ping_cmd\na" })
+	_ = c1.WriteFrame(core.Frame{ kind: "query"; id: 102; body: "ping_qry\nb" })
+
+	// Read all 13 frames on c1 (10 push.chat + 1 push.world + 1 cmd ok + 1 query ok).
+	var pushChatCount: I64 = 0
+	var pushWorldCount: I64 = 0
+	var okCmd = false
+	var okQry = false
+	var r = 0
+	for r < 13 {
+		match c1.ReadFrame() {
+			.Ok(f) => {
+				if f.kind == "push.chat" {
+					pushChatCount += 1
+				} else if f.kind == "push.world" {
+					pushWorldCount += 1
+					t.Assert(f.body == "broadcast", "unexpected broadcast body")
+				} else if f.kind == "ok" && f.id == 101 {
+					t.Assert(f.body == "cmd:a", "unexpected cmd reply")
+					okCmd = true
+				} else if f.kind == "ok" && f.id == 102 {
+					t.Assert(f.body == "qry:b", "unexpected query reply")
+					okQry = true
+				} else {
+					t.Fail("unexpected frame on c1: " + f.kind + ":" + f.body)
+				}
+			}
+			.Err(e) => t.Fail("c1 read failed: " + e.ToString())
+		}
+		r += 1
+	}
+	_ = <-pushDone
+	_ = <-pushDone
+	t.Assert(pushChatCount == 10, "expected 10 push.chat frames")
+	t.Assert(pushWorldCount == 1, "expected 1 push.world frame")
+	t.Assert(okCmd && okQry, "expected both cmd and query replies")
+
+	// Player 2 receives the broadcast push.
+	match c2.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "push.world", "c2 expected push.world")
+			t.Assert(f.body == "broadcast", "c2 expected broadcast body")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Re-login player 1 on a fresh connection c1New, then close stale c1:
+	// stale c1 disconnect MUST NOT unregister c1New's push callback!
+	let c1New = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c1New.Close()
+	}
+	_ = c1New.WriteFrame(core.Frame{ kind: "login"; id: 1; body: "" })
+	match c1New.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "c1New login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	c1.Close()
+	time.SleepMillis(30)
+
+	let deliveredAfterStale = sched.PushToPlayer(1, core.Frame{ kind: "push.after"; id: 88; body: "still-alive" })
+	t.Assert(deliveredAfterStale, "stale disconnect must not clobber re-logged-in session push")
+	match c1New.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "push.after", "c1New expected push.after")
+			t.Assert(f.body == "still-alive", "c1New expected still-alive")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+fun MakeTaggedRoomFactory(tag: String) -> RoomFactory {
+	(res) => {
+		let sealed = box false
+		let hooks = core.RoomHooks{
+			onJoin: (pid, _) => { .Ok(tag + ":joined:" + pid.ToString()) }
+			onInput: (_, _, payload) => {
+				if payload == "finish" {
+					*sealed = true
+					return .Ok(.Some(tag + ":finishing"))
+				}
+				.Ok(.Some(tag + ":echo:" + payload))
+			}
+			onTick: (_) => {
+				if *sealed {
+					return .Some(core.RoomOutcome{ roomId: res.roomId; reason: "finished"; settlementPayload: tag })
+				}
+				.None
+			}
+			onLeave: (_) => {}
+		}
+		core.RoomEngine.New(core.RoomConfig{
+			roomId: res.roomId
+			tickMs: 20
+			maxDurationMs: 5000
+			players: res.players
+		}, hooks)
+	}
+}
+
+@Test
+fun TestSceneGatewaySeamlessCrossHostHandoff(t: ^testing.Test) {
+	let ch = NewStubCoord()
+
+	var hostACfg = SceneHostConfig.Default()
+	hostACfg.hostId = "handoff-host-a"
+	hostACfg.net.bindHost = "127.0.0.1"
+	hostACfg.net.bindPort = 0
+	hostACfg.net.advertiseHost = "127.0.0.1"
+	hostACfg.net.advertisePort = 0
+	hostACfg.heartbeatMs = 200
+	hostACfg.hostTtlMs = 2000
+	let hostA = match SceneHost.Start(hostACfg, ch.coord, MakeTaggedRoomFactory("hostA"), (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		hostA.Drain()
+	}
+
+	var hostBCfg = SceneHostConfig.Default()
+	hostBCfg.hostId = "handoff-host-b"
+	hostBCfg.net.bindHost = "127.0.0.1"
+	hostBCfg.net.bindPort = 0
+	hostBCfg.net.advertiseHost = "127.0.0.1"
+	hostBCfg.net.advertisePort = 0
+	hostBCfg.heartbeatMs = 200
+	hostBCfg.hostTtlMs = 2000
+	let hostB = match SceneHost.Start(hostBCfg, ch.coord, MakeTaggedRoomFactory("hostB"), (_) => { .Ok(.()) }) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		hostB.Drain()
+	}
+
+	// Prepare & activate Room 1 on Host A, Room 2 on Host B.
+	match hostA.Prepare(RoomReservation{
+		roomId: 1
+		hostId: hostACfg.hostId
+		advertiseAddr: hostA.AdvertiseAddr()
+		controlAddr: hostA.AdvertiseAddr()
+		ttlMs: 10000
+		players: [55]
+		meta: ""
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match hostA.Activate(1) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	match hostB.Prepare(RoomReservation{
+		roomId: 2
+		hostId: hostBCfg.hostId
+		advertiseAddr: hostB.AdvertiseAddr()
+		controlAddr: hostB.AdvertiseAddr()
+		ttlMs: 10000
+		players: [55]
+		meta: ""
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match hostB.Activate(2) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Issue single-use scene tickets for Room 1 (Host A) and Room 2 (Host B).
+	let tok1 = "scene:handoff:1:55"
+	let tok2 = "scene:handoff:2:55"
+	_ = ch.coord.IssueTicket(TicketRecord{
+		token: tok1
+		kind: "scene"
+		playerId: 55
+		targetId: 1
+		targetAddr: hostA.AdvertiseAddr()
+		meta: ""
+	}, 10000)
+	_ = ch.coord.IssueTicket(TicketRecord{
+		token: tok2
+		kind: "scene"
+		playerId: 55
+		targetId: 2
+		targetAddr: hostB.AdvertiseAddr()
+		meta: ""
+	}, 10000)
+
+	var sgCfg = GatewayConfig.Default(0)
+	sgCfg.net.bindHost = "127.0.0.1"
+	sgCfg.net.bindPort = 0
+	let sg = match SceneGateway.Start(sgCfg) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sg.Drain()
+	}
+
+	// Single unbroken client TCP connection to SceneGateway.
+	let client = match transport.Conn.Dial("127.0.0.1", sg.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		client.Close()
+	}
+
+	// Enter Room 1 on Host A.
+	_ = client.WriteFrame(core.Frame{ kind: "enter"; id: 1; body: hostA.AdvertiseAddr() + "\n55\n" + tok1 })
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "bound", "expected bound on Host A")
+			t.Assert(f.id == 1, "expected roomId 1")
+			t.Assert(f.body.Contains("hostA:joined:55"), "expected hostA snapshot, got: " + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Send input on Room 1 (Host A).
+	_ = client.WriteFrame(core.Frame{ kind: "in"; id: 1; body: "step1" })
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "state", "expected state from Host A")
+			t.Assert(f.id == 1, "expected roomId 1")
+			t.Assert(f.body.Contains("hostA:echo:step1"), "expected hostA echo")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// Trigger seamless cross-host handoff from Room 1 (Host A) -> Room 2 (Host B)!
+	match hostA.HandoffPlayer(1, 55, hostB.AdvertiseAddr(), 2, tok2) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("HandoffPlayer failed: " + e.ToString())
+	}
+
+	// On the SAME unbroken TCP connection, client seamlessly receives Room 2's "bound" frame from Host B!
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "bound", "expected bound from Host B after handoff, got: " + f.kind + ":" + f.body)
+			t.Assert(f.id == 2, "expected roomId 2 after handoff")
+			t.Assert(f.body.Contains("hostB:joined:55"), "expected hostB snapshot, got: " + f.body)
+		}
+		.Err(e) => t.Fail("read after handoff failed: " + e.ToString())
+	}
+
+	// Client sends input on the SAME TCP connection -> routed seamlessly to Room 2 on Host B!
+	_ = client.WriteFrame(core.Frame{ kind: "in"; id: 1; body: "finish" })
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "state", "expected state from Host B, got: " + f.kind)
+			t.Assert(f.id == 2, "expected roomId 2")
+			t.Assert(f.body.Contains("hostB:finishing"), "expected hostB finishing state")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match client.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "sealed", "expected sealed from Host B, got: " + f.kind)
+			t.Assert(f.id == 2, "expected roomId 2")
+			t.Assert(f.body.Contains("hostB"), "expected hostB settlement payload")
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+}
+
+@Test
+fun TestSchedulerDisconnectHookFiresOnlyForActiveSession(t: ^testing.Test) {
+	let sh = NewStubStore()
+	let ch = NewStubCoord()
+	let reg = core.LogicRegistry.New()
+	let worker = LogicWorker.New(reg, sh.store)
+
+	var scfg = SchedulerConfig.Default()
+	scfg.shardId = 7
+	scfg.leaseTtlMs = 2000
+	scfg.leaseRenewMs = 100
+	let sched = match Scheduler.New(scfg, ch.coord, sh.store, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sched.Drain("test-end")
+	}
+
+	let events = Channel[String].New(8)
+	let count = box atomic.I64.New(0)
+	sched.SetOnDisconnect((shardId, playerId) => {
+		_ = (*count).FetchAdd(1)
+		_ = events.TrySend(shardId.ToString() + ":" + playerId.ToString())
+	})
+
+	var gcfg = GatewayConfig.Default(0)
+	gcfg.net.bindHost = "127.0.0.1"
+	gcfg.net.bindPort = 0
+	let gw = match LogicGateway.StartLocalWithWorker(gcfg, ch.coord, sched, worker) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		gw.Drain()
+	}
+
+	// 1. Player 42 logs in on c1.
+	let c1 = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = c1.WriteFrame(core.Frame{ kind: "login"; id: 42; body: "" })
+	match c1.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "c1 login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 2. Player 42 re-logs in on c2 (superseding c1). Closing stale c1 MUST NOT fire onDisconnect.
+	let c2 = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(c) => c
+		.Err(e) => {
+			c1.Close()
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = c2.WriteFrame(core.Frame{ kind: "login"; id: 42; body: "" })
+	match c2.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "c2 login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	c1.Close()
+	time.SleepMillis(50)
+	t.Assert((*count).Load() == 0, "stale disconnect must NOT trigger onDisconnect")
+
+	// 3. Closing active c2 MUST fire onDisconnect exactly once with (shardId=7, playerId=42).
+	c2.Close()
+	let got = match <-events {
+		.Some(v) => v
+		.None => ""
+	}
+	t.Assert(got == "7:42", "expected disconnect event 7:42, got: " + got)
+	time.SleepMillis(30)
+	t.Assert((*count).Load() == 1, "onDisconnect must fire exactly once")
+}
+
+@Test
+fun TestExecuteActionAndZeroKeyQuerySkipStoreAndScheduler(t: ^testing.Test) {
+	let txCalls = box atomic.I64.New(0)
+	let readCalls = box atomic.I64.New(0)
+	let sh = NewStubStore()
+	let countingStore = Store{
+		claimEpoch: (shardId) => sh.store.ClaimEpoch(shardId)
+		executeTx: (intent, keys, run) => {
+			_ = (*txCalls).FetchAdd(1)
+			sh.store.ExecuteTx(intent, keys, run)
+		}
+		readEntities: (keys) => {
+			_ = (*readCalls).FetchAdd(1)
+			sh.store.ReadEntities(keys)
+		}
+		fetchOutbox: (shardId, limit) => sh.store.FetchOutbox(shardId, limit)
+		ackOutbox: (ids) => sh.store.AckOutbox(ids)
+		close: () => sh.store.Close()
+	}
+
+	let ch = NewStubCoord()
+	var reg = core.LogicRegistry.New()
+	_ = reg.RegisterAction(core.ActionSpec{
+		name: "fast_ping"
+		handle: (actorId, payload) => { .Ok("act:" + actorId.ToString() + ":" + payload) }
+	})
+	_ = reg.RegisterQuery(core.QuerySpec{
+		name: "mem_status"
+		participants: (_, _) => .Ok([])
+		handle: (_, actorId, payload) => { .Ok("mem:" + actorId.ToString() + ":" + payload) }
+	})
+	let worker = LogicWorker.New(reg, countingStore)
+
+	var scfg = SchedulerConfig.Default()
+	scfg.shardId = 9
+	scfg.leaseTtlMs = 2000
+	scfg.leaseRenewMs = 100
+	let sched = match Scheduler.New(scfg, ch.coord, countingStore, worker) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match sched.Start() {
+		.Ok(ep) => ep
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		sched.Drain("test-end")
+	}
+
+	var gcfg = GatewayConfig.Default(0)
+	gcfg.net.bindHost = "127.0.0.1"
+	gcfg.net.bindPort = 0
+	let gw = match LogicGateway.StartLocalWithWorker(gcfg, ch.coord, sched, worker) {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		gw.Drain()
+	}
+
+	let c = match transport.Conn.Dial("127.0.0.1", gw.Port()) {
+		.Ok(conn) => conn
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		c.Close()
+	}
+
+	_ = c.WriteFrame(core.Frame{ kind: "login"; id: 123; body: "" })
+	match c.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "ok", "login expected ok")
+		.Err(e) => t.Fail(e.ToString())
+	}
+
+	// 1. Ephemeral "act" frame executes directly on LogicWorker (0 Store tx, 0 Store reads).
+	_ = c.WriteFrame(core.Frame{ kind: "act"; id: 1; body: "fast_ping\nhello" })
+	match c.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "ok" && f.id == 1 && f.body == "act:123:hello", "unexpected act reply: " + f.kind + ":" + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert((*txCalls).Load() == 0, "act frame must NOT invoke Store.ExecuteTx")
+	t.Assert((*readCalls).Load() == 0, "act frame must NOT invoke Store.ReadEntities")
+
+	// 2. Unknown action returns err without touching Store.
+	_ = c.WriteFrame(core.Frame{ kind: "act"; id: 2; body: "missing_act\n" })
+	match c.ReadFrame() {
+		.Ok(f) => t.Assert(f.kind == "err" && f.id == 2, "expected err for unknown action")
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert((*txCalls).Load() == 0 && (*readCalls).Load() == 0, "unknown act must not touch Store")
+
+	// 3. Zero-key "query" skips Store.ReadEntities completely (0 DB I/O).
+	_ = c.WriteFrame(core.Frame{ kind: "query"; id: 3; body: "mem_status\nping" })
+	match c.ReadFrame() {
+		.Ok(f) => {
+			t.Assert(f.kind == "ok" && f.id == 3 && f.body == "mem:123:ping", "unexpected zero-key query reply: " + f.kind + ":" + f.body)
+		}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	t.Assert((*txCalls).Load() == 0 && (*readCalls).Load() == 0, "zero-key query must skip Store.ReadEntities")
 }

@@ -29,7 +29,15 @@ enum RoomCmd {
 	Bind(I64, transport.Stream, Channel[RoomBindReply])
 	Input(I64, I64, I64, String)
 	Unbind(I64, I64)
+	Push(List[I64], String)
+	Handoff(I64, String, I64, String, ?Channel[Bool])
 	ForceSeal(String)
+}
+
+/// Encodes a SceneHost -> SceneGateway seamless cross-host handoff control message.
+/// Wire format on `transport.Stream`: `"handoff\n<nextHostAddr>\n<nextRoomId>\n<playerId>\n<nextToken>"`.
+pub fun EncodeHandoffPayload(nextHostAddr: String, nextRoomId: I64, playerId: I64, nextToken: String) -> String {
+	"handoff\n" + nextHostAddr + "\n" + nextRoomId.ToString() + "\n" + playerId.ToString() + "\n" + nextToken
 }
 
 struct RoomBindReply {
@@ -199,9 +207,10 @@ def SceneHost {
 	}
 
 	/// Reserves a room slot on this host for a relative `res.ttlMs`.
+	/// `res.players` may be empty for dynamic open-seat rooms (e.g. open-world zones).
 	pub fun Prepare(self, res: RoomReservation) -> Unit ! core.Error {
-		if res.roomId <= 0 || res.players.Len() == 0 {
-			return .Err(core.Error.Invalid("prepare", "roomId > 0 and non-empty players required"))
+		if res.roomId <= 0 {
+			return .Err(core.Error.Invalid("prepare", "roomId > 0 required"))
 		}
 		let ttl = if res.ttlMs > 0 { res.ttlMs } else { self.cfg.reservationTtlMs }
 		let nowNs = time.NowNanos()
@@ -254,7 +263,7 @@ def SceneHost {
 		}
 
 		let engine = try self.factory(pending.res)
-		let cmdCh = Channel[RoomCmd].New(128)
+		let cmdCh = Channel[RoomCmd].New(1024)
 		let drainErr = box Option[core.Error].None
 		self.mu.With((st) => {
 			if st.draining || (*self.stopping).Load() {
@@ -284,6 +293,74 @@ def SceneHost {
 		.Ok(.())
 	}
 
+	/// Triggers a seamless cross-host handoff for `playerId` in active `roomId` to
+	/// `(nextHostAddr, nextRoomId)` using single-use `nextToken`. Sends the `"handoff"`
+	/// control message on the player's mux stream in FIFO order, unbinds the player
+	/// from the current room, and closes the old stream.
+	pub fun HandoffPlayer(self, roomId: I64, playerId: I64, nextHostAddr: String, nextRoomId: I64, nextToken: String) -> Unit ! core.Error {
+		if roomId <= 0 || playerId <= 0 || nextHostAddr.Len() == 0 || nextRoomId <= 0 || nextToken.Len() == 0 {
+			return .Err(core.Error.Invalid("handoff", "roomId, playerId, nextRoomId > 0 and non-empty nextHostAddr/nextToken required"))
+		}
+		let cmdChOpt = box Option[Channel[RoomCmd]].None
+		self.mu.With((st) => {
+			if let .Some(r) = st.rooms.Get(roomId) {
+				*cmdChOpt = .Some(r.cmdCh)
+			}
+		})
+		let cmdCh = match *cmdChOpt {
+			.Some(ch) => ch
+			.None => return .Err(core.Error.Rejected("room-not-found", "room is not active"))
+		}
+		let replyCh = Channel[Bool].New(1)
+		match cmdCh.TrySend(RoomCmd.Handoff(playerId, nextHostAddr, nextRoomId, nextToken, .Some(replyCh))) {
+			.Ok => {}
+			_ => return .Err(core.Error.Busy("room-busy", "room command queue full or closed"))
+		}
+		match <-replyCh {
+			.Some(ok) => {
+				if ok { return .Ok(.()) }
+				.Err(core.Error.Rejected("player-not-bound", "player is not bound in room"))
+			}
+			.None => .Err(core.Error.Rejected("room-sealed", "room ended before handoff"))
+		}
+	}
+
+	/// Non-blocking handoff request safe to invoke from inside `RoomHooks.onInput` / `onTick`
+	/// without blocking `runRoomLoop`.
+	pub fun RequestHandoff(self, roomId: I64, playerId: I64, nextHostAddr: String, nextRoomId: I64, nextToken: String) -> Bool {
+		if roomId <= 0 || playerId <= 0 || nextHostAddr.Len() == 0 || nextRoomId <= 0 || nextToken.Len() == 0 {
+			return false
+		}
+		let cmdChOpt = box Option[Channel[RoomCmd]].None
+		self.mu.With((st) => {
+			if let .Some(r) = st.rooms.Get(roomId) {
+				*cmdChOpt = .Some(r.cmdCh)
+			}
+		})
+		match *cmdChOpt {
+			.Some(ch) => match ch.TrySend(RoomCmd.Handoff(playerId, nextHostAddr, nextRoomId, nextToken, .None)) {
+				.Ok => true
+				_ => false
+			}
+			.None => false
+		}
+	}
+
+	/// Non-blocking broadcast/push to specified bound players in `roomId`, executed
+	/// in FIFO order on the room's goroutine (safe to call from inside `RoomHooks`).
+	pub fun PushToRoomPlayers(self, roomId: I64, playerIds: List[I64], kind: String, body: String) {
+		if roomId <= 0 || playerIds.Len() == 0 || kind.Len() == 0 { return }
+		let cmdChOpt = box Option[Channel[RoomCmd]].None
+		self.mu.With((st) => {
+			if let .Some(r) = st.rooms.Get(roomId) {
+				*cmdChOpt = .Some(r.cmdCh)
+			}
+		})
+		if let .Some(ch) = *cmdChOpt {
+			_ = ch.TrySend(RoomCmd.Push(playerIds, kind + "\n" + body))
+		}
+	}
+
 	fun runRoomLoop(self, roomId: I64, initialEngine: core.RoomEngine, cmdCh: Channel[RoomCmd]) {
 		var engine = initialEngine
 		let tickMs = if engine.tickMs < 1 { 50 } else { engine.tickMs }
@@ -310,6 +387,9 @@ def SceneHost {
 											old.stream.CloseWithReason("replaced")
 										}
 										streams.Set(pid, BoundStream{ epoch: br.epoch; stream: stream })
+										// Send "bound" directly on runRoomLoop BEFORE any Push/state/sealed
+										// frame can be emitted for this stream (strict FIFO ordering).
+										_ = stream.Send("bound\n" + br.epoch.ToString() + "\n" + br.snapshot)
 										_ = replyCh.TrySend(RoomBindReply{
 											ok: true
 											epoch: br.epoch
@@ -352,6 +432,32 @@ def SceneHost {
 								if let .Some(bs) = streams.Get(pid) {
 									if bs.epoch == epoch {
 										_ = streams.Delete(pid)
+									}
+								}
+							}
+							.Push(pids, wireMsg) => {
+								for targetPid in pids {
+									if let .Some(bs) = streams.Get(targetPid) {
+										_ = bs.stream.Send(wireMsg)
+									}
+								}
+							}
+							.Handoff(pid, nextHostAddr, nextRoomId, nextToken, replyChOpt) => {
+								match streams.Get(pid) {
+									.Some(bs) => {
+										let payload = EncodeHandoffPayload(nextHostAddr, nextRoomId, pid, nextToken)
+										_ = bs.stream.Send(payload)
+										engine.Unbind(pid, bs.epoch)
+										_ = streams.Delete(pid)
+										bs.stream.CloseWithReason("handoff")
+										if let .Some(rc) = replyChOpt {
+											_ = rc.TrySend(true)
+										}
+									}
+									.None => {
+										if let .Some(rc) = replyChOpt {
+											_ = rc.TrySend(false)
+										}
 									}
 								}
 							}
@@ -410,6 +516,11 @@ def SceneHost {
 								err: sealedErr
 							})
 							s.CloseWithReason("room-sealed")
+						}
+						.Handoff(_, _, _, _, replyChOpt) => {
+							if let .Some(rc) = replyChOpt {
+								_ = rc.TrySend(false)
+							}
 						}
 						_ => {}
 					}
@@ -542,10 +653,6 @@ def SceneHost {
 		let bindEpoch = bindReply.epoch
 		defer {
 			_ = cmdCh.TrySend(RoomCmd.Unbind(playerId, bindEpoch))
-		}
-
-		if let .Err(_) = stream.Send("bound\n" + bindEpoch.ToString() + "\n" + bindReply.snapshot) {
-			return
 		}
 
 		// Process player input frames: "in\n<seq>\n<payload>"

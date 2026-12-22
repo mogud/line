@@ -43,6 +43,8 @@ pub struct RoomEngine {
 	pub maxDurationMs: I64
 	elapsedMs: I64
 	sealed: Bool
+	dynamicSeats: Bool
+	nextSlot: I64
 	outcome: ?RoomOutcome
 	seats: Map[I64, Seat]
 	hooks: RoomHooks
@@ -77,8 +79,31 @@ def RoomEngine {
 			maxDurationMs: cfg.maxDurationMs
 			elapsedMs: 0
 			sealed: false
+			dynamicSeats: false
+			nextSlot: slot
 			outcome: .None
 			seats: seats
+			hooks: hooks
+		})
+	}
+
+	/// Creates a persistent open-seat room engine (e.g. open-world zone) where
+	/// any positive `playerId` may dynamically bind/unbind. If `maxDurationMs == 0`,
+	/// the room runs until explicitly sealed or host drain.
+	pub fun NewOpen(roomId: I64, tickMs: I64, maxDurationMs: I64, hooks: RoomHooks) -> RoomEngine ! Error {
+		if roomId <= 0 || tickMs < 1 || maxDurationMs < 0 {
+			return .Err(Error.Invalid("room-config", "roomId > 0, tickMs >= 1, maxDurationMs >= 0 required"))
+		}
+		.Ok(RoomEngine{
+			roomId: roomId
+			tickMs: tickMs
+			maxDurationMs: maxDurationMs
+			elapsedMs: 0
+			sealed: false
+			dynamicSeats: true
+			nextSlot: 0
+			outcome: .None
+			seats: [:]
 			hooks: hooks
 		})
 	}
@@ -98,7 +123,20 @@ def RoomEngine {
 		}
 		var seat = match self.seats.Get(playerId) {
 			.Some(s) => s
-			.None => return .Err(Error.Rejected("not-a-member", "player does not belong to room"))
+			.None => {
+				if !self.dynamicSeats || playerId <= 0 {
+					return .Err(Error.Rejected("not-a-member", "player does not belong to room"))
+				}
+				let s = Seat{
+					playerId: playerId
+					slot: self.nextSlot
+					bindEpoch: 0
+					ackSeq: 0
+					connected: false
+				}
+				self.nextSlot += 1
+				s
+			}
 		}
 		seat.bindEpoch += 1
 		seat.connected = true
@@ -135,9 +173,13 @@ def RoomEngine {
 	pub fun Unbind(var self, playerId: I64, bindEpoch: I64) {
 		if let .Some(s) = self.seats.Get(playerId) {
 			if s.bindEpoch == bindEpoch && s.connected {
-				var updated = s
-				updated.connected = false
-				self.seats.Set(playerId, updated)
+				if self.dynamicSeats {
+					_ = self.seats.Delete(playerId)
+				} else {
+					var updated = s
+					updated.connected = false
+					self.seats.Set(playerId, updated)
+				}
 				self.hooks.onLeave(playerId)
 			}
 		}
@@ -154,7 +196,7 @@ def RoomEngine {
 			self.outcome = .Some(out)
 			return self.outcome
 		}
-		if self.elapsedMs >= self.maxDurationMs {
+		if self.maxDurationMs > 0 && self.elapsedMs >= self.maxDurationMs {
 			let out = RoomOutcome{ roomId: self.roomId; reason: "timeout"; settlementPayload: "" }
 			self.sealed = true
 			self.outcome = .Some(out)

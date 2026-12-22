@@ -11,6 +11,8 @@
 import line.core
 
 pub type KickCallback = () -> Unit
+pub type PushCallback = (core.Frame) -> Bool
+pub type DisconnectCallback = (I64, I64) -> Unit
 
 /// Handle returned on successful login, used to detach or verify ownership.
 pub struct SessionHandle {
@@ -24,6 +26,7 @@ struct ActiveSession {
 	sessionId: I64
 	gatewayAddr: String
 	onKick: KickCallback
+	pushFn: ?PushCallback
 }
 
 struct SessionState {
@@ -173,7 +176,12 @@ def SessionTable {
 				}
 				*kickedCallback = .Some(old.onKick)
 			}
-			st.sessions.Set(playerId, ActiveSession{ sessionId: sid; gatewayAddr: gatewayAddr; onKick: onKick })
+			st.sessions.Set(playerId, ActiveSession{
+				sessionId: sid
+				gatewayAddr: gatewayAddr
+				onKick: onKick
+				pushFn: .None
+			})
 		})
 
 		if let .Some(e) = *installErr {
@@ -193,6 +201,91 @@ def SessionTable {
 			shardId: self.shardId
 			gatewayAddr: gatewayAddr
 		})
+	}
+
+	/// Registers a push callback for `playerId` ONLY if `sessionId` matches the
+	/// currently installed session. Returns `true` if registered.
+	pub fun RegisterPush(self, playerId: I64, sessionId: I64, pushFn: PushCallback) -> Bool {
+		let ok = box false
+		self.mu.With((st) => {
+			if let .Some(cur) = st.sessions.Get(playerId) {
+				if cur.sessionId == sessionId {
+					var updated = cur
+					updated.pushFn = .Some(pushFn)
+					st.sessions.Set(playerId, updated)
+					*ok = true
+				}
+			}
+		})
+		*ok
+	}
+
+	/// Unregisters the push callback for `playerId` ONLY if `sessionId` matches
+	/// the currently installed session (stale disconnects never clobber newer sessions).
+	/// Returns `true` ONLY when `sessionId` matched the active session and its push callback was removed.
+	pub fun UnregisterPush(self, playerId: I64, sessionId: I64) -> Bool {
+		let removed = box false
+		self.mu.With((st) => {
+			if let .Some(cur) = st.sessions.Get(playerId) {
+				if cur.sessionId == sessionId {
+					if let .Some(_) = cur.pushFn {
+						var updated = cur
+						updated.pushFn = .None
+						st.sessions.Set(playerId, updated)
+						*removed = true
+					}
+				}
+			}
+		})
+		*removed
+	}
+
+	/// Sends an async push `frame` to `playerId` OUTSIDE the session mutex.
+	/// Returns `true` if delivered, `false` if offline or push write failed.
+	pub fun PushToPlayer(self, playerId: I64, frame: core.Frame) -> Bool {
+		let cbOpt = box Option[PushCallback].None
+		self.mu.With((st) => {
+			if let .Some(cur) = st.sessions.Get(playerId) {
+				*cbOpt = cur.pushFn
+			}
+		})
+		match *cbOpt {
+			.Some(fn) => fn(frame)
+			.None => false
+		}
+	}
+
+	/// Sends an async push `frame` to all specified online `playerIds` OUTSIDE
+	/// the session mutex. Returns the number of players successfully delivered to.
+	pub fun PushToPlayers(self, playerIds: List[I64], frame: core.Frame) -> I64 {
+		let cbs: List[PushCallback] = []
+		self.mu.With((st) => {
+			for pid in playerIds {
+				if let .Some(cur) = st.sessions.Get(pid) {
+					if let .Some(fn) = cur.pushFn {
+						cbs.Push(fn)
+					}
+				}
+			}
+		})
+		var delivered: I64 = 0
+		for fn in cbs {
+			if fn(frame) {
+				delivered += 1
+			}
+		}
+		delivered
+	}
+
+	/// Returns the list of currently online player IDs on this shard.
+	pub fun OnlinePlayerIds(self) -> List[I64] {
+		let ids: List[I64] = []
+		self.mu.With((st) => {
+			for pid in st.sessions.Keys() {
+				ids.Push(pid)
+			}
+		})
+		ids
 	}
 
 	/// Detaches a session only if `sessionId` matches the currently installed session.

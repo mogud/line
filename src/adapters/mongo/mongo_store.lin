@@ -150,8 +150,8 @@ fun MapMongoResult[T](res: T ! mongo.Error) -> T ! core.Error {
 	}
 }
 
-fun ReceiptId(actorId: I64, requestId: I64) -> String {
-	actorId.ToString() + ":" + requestId.ToString()
+fun ReceiptId(shardId: I64, actorId: I64, requestId: I64) -> String {
+	shardId.ToString() + ":" + actorId.ToString() + ":" + requestId.ToString()
 }
 
 fun OutboxId(intent: core.TxIntent, seq: I64) -> String {
@@ -192,8 +192,8 @@ fun DecodePlayerEvents(doc: bson.Document) -> List[core.PlayerEvent] ! mongo.Err
 	.Ok(out)
 }
 
-fun EncodeReceiptDoc(id: String, r: core.Receipt, events: List[core.PlayerEvent]) -> bson.Document {
-	bson.D().Str("_id", id).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events)).Add("createdAt", bson.Value.DateTime(time.SystemTime.Now().UnixMillis()))
+fun EncodeReceiptDoc(id: String, shardId: I64, r: core.Receipt, events: List[core.PlayerEvent]) -> bson.Document {
+	bson.D().Str("_id", id).Long("shardId", shardId).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events)).Add("createdAt", bson.Value.DateTime(time.SystemTime.Now().UnixMillis()))
 }
 
 fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
@@ -329,7 +329,7 @@ def MongoStore {
 		let outboxIdx = bson.D().Str("name", "idx_outbox_shard_acked_fifo").Doc("key", bson.D().Int("shardId", 1).Int("acked", 1).Int("epoch", 1).Int("requestId", 1).Int("seq", 1))
 		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.outboxCol).ArrayOf("indexes", [bson.Value.Object(outboxIdx)])))
 
-		let receiptIdx = bson.D().Str("name", "idx_receipt_actor_req").Doc("key", bson.D().Int("actorId", 1).Int("requestId", 1)).BoolVal("unique", true)
+		let receiptIdx = bson.D().Str("name", "idx_receipt_actor_req").Doc("key", bson.D().Int("shardId", 1).Int("actorId", 1).Int("requestId", 1)).BoolVal("unique", true)
 		let receiptIndexes: List[bson.Value] = [bson.Value.Object(receiptIdx)]
 		if self.receiptTtlSeconds > 0 {
 			let ttlIdx = bson.D().Str("name", "idx_receipt_ttl").Doc("key", bson.D().Int("createdAt", 1)).Long("expireAfterSeconds", self.receiptTtlSeconds)
@@ -360,7 +360,7 @@ def MongoStore {
 
 	/// Executes an idempotent, epoch-fenced multi-document snapshot transaction.
 	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
-		let rId = ReceiptId(intent.actorId, intent.requestId)
+		let rId = ReceiptId(intent.shardId, intent.actorId, intent.requestId)
 		let appErr = box Option[core.Error].None
 
 		let txRes = mongo.WithTransaction[runtime.TxResult](self.client, (tx) => {
@@ -440,7 +440,7 @@ def MongoStore {
 							reply: ""
 							errorCode: e.code
 						}
-						try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, rejected, []))
+						try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, intent.shardId, rejected, []))
 						return .Ok(runtime.TxResult{ receipt: rejected; playerEvents: []; replayed: false })
 					}
 					*appErr = .Some(e)
@@ -481,7 +481,7 @@ def MongoStore {
 						reply: reply
 						errorCode: ""
 					}
-					try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, receipt, ctx.playerEvents))
+					try tx.Insert(self.receiptsCol, EncodeReceiptDoc(rId, intent.shardId, receipt, ctx.playerEvents))
 					.Ok(runtime.TxResult{ receipt: receipt; playerEvents: ctx.playerEvents; replayed: false })
 				}
 			}

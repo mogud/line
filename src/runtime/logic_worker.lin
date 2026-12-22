@@ -44,6 +44,7 @@ def LogicWorker {
 
 	/// Executes a read-only query directly via `Store.ReadEntities`, bypassing
 	/// `Scheduler` mailboxes, shard epoch fencing, write transactions, and receipts.
+	/// When `keys.Len() == 0`, skips `Store.ReadEntities` completely for zero DB I/O.
 	pub fun ExecuteQuery(self, actorId: I64, queryName: String, payload: String) -> String ! core.Error {
 		if actorId <= 0 || queryName.Len() == 0 {
 			return .Err(core.Error.Invalid("query-args", "actorId > 0 and non-empty queryName required"))
@@ -53,8 +54,21 @@ def LogicWorker {
 			.None => return .Err(core.Error.Invalid("unknown-query", "unregistered query: " + queryName))
 		}
 		let keys = try self.registry.ResolveQueryKeys(queryName, actorId, payload)
-		let snaps = try self.store.ReadEntities(keys)
+		let snaps: List[core.Snapshot] = if keys.Len() == 0 { [] } else { try self.store.ReadEntities(keys) }
 		let ctx = box core.TxContext.New(snaps)
 		spec.handle(ctx, actorId, payload)
+	}
+
+	/// Executes an ephemeral non-transactional action directly on `LogicWorker`,
+	/// bypassing `Scheduler`, `Store.ExecuteTx`, and `line_receipts` completely.
+	pub fun ExecuteAction(self, actorId: I64, actionName: String, payload: String) -> String ! core.Error {
+		if actorId <= 0 || actionName.Len() == 0 {
+			return .Err(core.Error.Invalid("action-args", "actorId > 0 and non-empty actionName required"))
+		}
+		let spec = match self.registry.LookupAction(actionName) {
+			.Some(s) => s
+			.None => return .Err(core.Error.Invalid("unknown-action", "unregistered action: " + actionName))
+		}
+		spec.handle(actorId, payload)
 	}
 }

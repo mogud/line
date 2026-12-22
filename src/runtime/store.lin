@@ -42,7 +42,7 @@ pub struct Store {
 	/// Executes an idempotent multi-entity transaction fenced by `(intent.shardId, intent.epoch)`:
 	/// 1. Validates `keys` (`1..MAX_TX_ENTITIES`, unique, valid).
 	/// 2. Verifies the shard's current epoch equals `intent.epoch` (else `ErrorKind.Fenced`).
-	/// 3. Looks up receipt by `(intent.actorId, intent.requestId)`:
+	/// 3. Looks up receipt by `(intent.shardId, intent.actorId, intent.requestId)`:
 	///    - If found with matching `(command, body)`, returns stored `TxResult` with `replayed = true`
 	///      and the persisted `playerEvents`.
 	///    - If found with mismatched `(command, body)`, returns `ErrorKind.Invalid("id-reused", ...)`.

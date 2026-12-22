@@ -788,3 +788,68 @@ fun TestMemoryStoreReadEntities(t: ^testing.Test) {
 		.Err(e) => ExpectErrKind(t, e, .Invalid, "no-participants")
 	}
 }
+
+@Test
+fun TestMemoryStoreCrossShardReceiptIsolation(t: ^testing.Test) {
+	let mem = memory.MemoryStore.New()
+	let store = mem.Store()
+	defer {
+		store.Close()
+	}
+
+	let ep1 = match store.ClaimEpoch(1) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let ep2 = match store.ClaimEpoch(2) {
+		.Ok(e) => e
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let k1 = core.EntityKey.New("player", 1000000001)
+	let k2 = core.EntityKey.New("player", 2000000001)
+
+	let r1 = match store.ExecuteTx(core.TxIntent{
+		shardId: 1
+		epoch: ep1
+		actorId: 1
+		requestId: 1
+		command: "create"
+		body: "r1"
+	}, [k1], (ctx) => {
+		try ctx.PutRaw(k1, "realm1")
+		.Ok("ok-r1")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("shard 1 tx failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!r1.replayed && r1.receipt.reply == "ok-r1", "shard 1 reply mismatch")
+
+	// Same (actorId=1, requestId=1) on shardId=2 must NOT collide or replay shard 1's receipt.
+	let r2 = match store.ExecuteTx(core.TxIntent{
+		shardId: 2
+		epoch: ep2
+		actorId: 1
+		requestId: 1
+		command: "create"
+		body: "r2"
+	}, [k2], (ctx) => {
+		try ctx.PutRaw(k2, "realm2")
+		.Ok("ok-r2")
+	}) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("shard 2 tx failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(!r2.replayed && r2.receipt.reply == "ok-r2", "shard 2 reply mismatch")
+}

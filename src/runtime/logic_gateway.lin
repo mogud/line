@@ -172,11 +172,36 @@ def LogicGateway {
 	fun serveLocalConn(self, conn: transport.Conn, coord: Coordinator, scheduler: Scheduler, workerOpt: ?LogicWorker) {
 		var authedPlayerId: I64 = 0
 		var authedSessionId: I64 = 0
+		// Bounded per-connection push channel isolates slow clients from healthy
+		// broadcast recipients; transport.Conn.WriteFrame is already frame-atomic.
+		let pushCh = Channel[core.Frame].New(64)
+		let pushDone = Channel[I64].New(1)
+		_ = spawn {
+			defer {
+				_ = pushDone.TrySend(1)
+			}
+			for true {
+				match <-pushCh {
+					.Some(pf) => {
+						if conn.IsClosed() { return }
+						if let .Err(_) = conn.WriteFrame(pf) {
+							conn.Close()
+							return
+						}
+					}
+					.None => return
+				}
+			}
+		}
 		defer {
 			if authedPlayerId > 0 && authedSessionId > 0 {
+				_ = scheduler.UnregisterPush(authedPlayerId, authedSessionId)
 				scheduler.sessions.Logout(coord, authedPlayerId, authedSessionId)
 			}
+			var ch = pushCh
+			ch.Close()
 			conn.Close()
+			_ = <-pushDone
 		}
 
 		let advAddr = self.cfg.net.AdvertiseAddr()
@@ -196,8 +221,17 @@ def LogicGateway {
 				let loginRes = if frame.body.Len() > 0 { scheduler.sessions.LoginWithTicket(coord, pid, frame.body, advAddr, () => { conn.Close() }) } else { scheduler.sessions.InstallSession(coord, pid, advAddr, () => { conn.Close() }) }
 				match loginRes {
 					.Ok(handle) => {
+						if authedPlayerId > 0 && authedSessionId > 0 {
+							_ = scheduler.UnregisterPush(authedPlayerId, authedSessionId)
+						}
 						authedPlayerId = handle.playerId
 						authedSessionId = handle.sessionId
+						_ = scheduler.sessions.RegisterPush(handle.playerId, handle.sessionId, (pushFrame) => {
+							match pushCh.TrySend(pushFrame) {
+								.Ok => true
+								_ => false
+							}
+						})
 						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: handle.sessionId; body: "logged-in" }) {
 							return
 						}
@@ -234,6 +268,45 @@ def LogicGateway {
 					.Some(worker) => {
 						let pair = SplitFirstLine(frame.body)
 						match worker.ExecuteQuery(authedPlayerId, pair.head, pair.tail) {
+							.Ok(reply) => {
+								if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: frame.id; body: reply }) {
+									return
+								}
+							}
+							.Err(e) => {
+								if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "err"; id: frame.id; body: FormatErrorBody(e) }) {
+									return
+								}
+							}
+						}
+					}
+				}
+				continue
+			}
+			if frame.kind == "act" {
+				if authedPlayerId <= 0 {
+					if let .Err(_) = conn.WriteFrame(core.Frame{
+						kind: "err"
+						id: frame.id
+						body: FormatErrorBody(core.Error.Rejected("unauthenticated", "login required before sending actions"))
+					}) {
+						return
+					}
+					continue
+				}
+				match workerOpt {
+					.None => {
+						if let .Err(_) = conn.WriteFrame(core.Frame{
+							kind: "err"
+							id: frame.id
+							body: FormatErrorBody(core.Error.Invalid("action-disabled", "action worker not attached"))
+						}) {
+							return
+						}
+					}
+					.Some(worker) => {
+						let pair = SplitFirstLine(frame.body)
+						match worker.ExecuteAction(authedPlayerId, pair.head, pair.tail) {
 							.Ok(reply) => {
 								if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: frame.id; body: reply }) {
 									return

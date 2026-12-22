@@ -1,0 +1,201 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.atomic
+import std.sync
+import std.testing
+
+fun ListEquals(a: List[I64], b: List[I64]) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i = 0
+	for i < a.Len() {
+		if a[i] != b[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestAoiEnterMoveLeaveCrossCell(t: ^testing.Test) {
+	var grid = AoiGrid.New(10)
+	t.Assert(grid.CellSize() == 10 && grid.RadiusCells() == 1, "default grid config mismatch")
+
+	// Clamp non-positive cellSize to 1
+	let clamped = AoiGrid.New(0)
+	t.Assert(clamped.CellSize() == 1, "cellSize <= 0 should clamp to 1")
+
+	// Place entities:
+	// id=1 at (5, 5) -> cell (0, 0)
+	// id=2 at (15, 5) -> cell (1, 0)
+	// id=3 at (25, 5) -> cell (2, 0)
+	// id=4 at (35, 5) -> cell (3, 0)
+	let d1 = grid.Enter(1, 5, 5)
+	t.Assert(d1.entered.Len() == 0 && d1.left.Len() == 0 && d1.stay.Len() == 0, "first entity sees nobody")
+
+	let d2 = grid.Enter(2, 15, 5)
+	t.Assert(ListEquals(d2.entered, [1]), "id=2 should see id=1")
+
+	let d3 = grid.Enter(3, 25, 5)
+	t.Assert(ListEquals(d3.entered, [2]), "id=3 should see only id=2")
+
+	let d4 = grid.Enter(4, 35, 5)
+	t.Assert(ListEquals(d4.entered, [3]), "id=4 should see only id=3")
+
+	t.Assert(grid.Count() == 4 && grid.CellCount() == 4, "expected 4 entities in 4 cells")
+
+	// Same-cell fast path: move id=2 within cell (1, 0) from (15, 5) to (19, 9)
+	let same = grid.Move(2, 19, 9)
+	t.Assert(same.entered.Len() == 0 && same.left.Len() == 0 && ListEquals(same.stay, [1, 3]), "same-cell move mismatch")
+
+	// Cross-cell move: move id=2 from cell (1, 0) to cell (2, 0) at (22, 5)
+	// Old 3x3 covers x in [0, 1, 2]; new 3x3 covers x in [1, 2, 3].
+	// id=1 (cell 0,0) leaves; id=3 (cell 2,0) stays; id=4 (cell 3,0) enters.
+	let cross = grid.Move(2, 22, 5)
+	t.Assert(ListEquals(cross.entered, [4]), "cross-cell entered mismatch")
+	t.Assert(ListEquals(cross.left, [1]), "cross-cell left mismatch")
+	t.Assert(ListEquals(cross.stay, [3]), "cross-cell stay mismatch")
+	t.Assert(grid.CellCount() == 3, "old cell (1,0) should be cleaned up when empty")
+
+	// Re-Enter on existing entity delegates to Move cleanly
+	let reenter = grid.Enter(2, 24, 5)
+	t.Assert(reenter.entered.Len() == 0 && reenter.left.Len() == 0 && ListEquals(reenter.stay, [3, 4]), "re-enter should behave like Move")
+
+	// Neighbors & QueryArea
+	t.Assert(ListEquals(grid.Neighbors(2), [3, 4]), "Neighbors(2) mismatch")
+	t.Assert(ListEquals(grid.QueryArea(25, 5), [2, 3, 4]), "QueryArea should include entity at center")
+
+	// Leave cleans up entity and empty cells
+	let sawLeave = grid.Leave(2)
+	t.Assert(ListEquals(sawLeave, [3, 4]), "Leave(2) should return neighbors [3, 4]")
+	t.Assert(grid.Count() == 3 && !grid.Has(2), "id=2 should be removed")
+	t.Assert(grid.Leave(999).Len() == 0, "Leave on absent entity should return empty")
+
+	_ = grid.Leave(1)
+	_ = grid.Leave(3)
+	_ = grid.Leave(4)
+	t.Assert(grid.Count() == 0 && grid.CellCount() == 0, "all empty cells must be cleaned up")
+}
+
+@Test
+fun TestAoiNegativeCoordinatesFloorDiv(t: ^testing.Test) {
+	var grid = AoiGrid.New(10)
+
+	// Verify uniform cell width across 0 boundary:
+	// -11 -> cell -2
+	// -10 -> cell -1
+	// -1  -> cell -1
+	// 0   -> cell 0
+	// 9   -> cell 0
+	// 10  -> cell 1
+	_ = grid.Enter(1, -11, -11) // cell (-2, -2)
+	_ = grid.Enter(2, -10, -10) // cell (-1, -1)
+	_ = grid.Enter(3, -1, -1) // cell (-1, -1)
+	_ = grid.Enter(4, 0, 0) // cell (0, 0)
+	_ = grid.Enter(5, 10, 10) // cell (1, 1)
+
+	// Cell (-1, -1) has neighbors in [-2..0, -2..0]: sees 1, 2/3, 4, NOT 5 (cell 1,1).
+	t.Assert(ListEquals(grid.Neighbors(2), [1, 3, 4]), "cell (-1,-1) neighbors mismatch")
+	t.Assert(ListEquals(grid.Neighbors(3), [1, 2, 4]), "id=3 at (-1,-1) must share cell (-1,-1) with -10, not cell (0,0)")
+
+	// Cell (-2, -2) sees only (-1, -1) = [2, 3], NOT (0, 0) = 4!
+	t.Assert(ListEquals(grid.Neighbors(1), [2, 3]), "cell (-2,-2) must NOT see cell (0,0)")
+
+	// Move id=3 from (-1, -1) [cell -1,-1] to (0, 0) [cell 0,0]:
+	// id=1 (-2,-2) leaves, id=5 (1,1) enters, id=2 and id=4 stay.
+	let diff = grid.Move(3, 0, 0)
+	t.Assert(ListEquals(diff.entered, [5]), "crossing -1 -> 0 should enter (1,1)")
+	t.Assert(ListEquals(diff.left, [1]), "crossing -1 -> 0 should leave (-2,-2)")
+	t.Assert(ListEquals(diff.stay, [2, 4]), "crossing -1 -> 0 stay mismatch")
+}
+
+@Test
+fun TestAoiStress250EntitiesAndConcurrentIndependentGrids(t: ^testing.Test) {
+	// Single-grid 250-entity churn + exact invariant verification
+	var grid = AoiGrid.New(16)
+	var i = 1
+	for i <= 250 {
+		let x = i % 25 * 8 - 100
+		let y = i / 25 * 8 - 40
+		_ = grid.Enter(i, x, y)
+		i += 1
+	}
+	t.Assert(grid.Count() == 250, "expected 250 entities")
+
+	// Move all 250 entities across multiple cells and verify symmetry (A sees B iff B sees A)
+	var step = 1
+	for step <= 5 {
+		var id = 1
+		for id <= 250 {
+			let nx = (id * 7 + step * 19) % 200 - 100
+			let ny = (id * 11 + step * 23) % 200 - 100
+			_ = grid.Move(id, nx, ny)
+			id += 1
+		}
+		step += 1
+	}
+
+	// Spot-check symmetry between Neighbors(a) and Neighbors(b)
+	var checkId = 1
+	for checkId <= 40 {
+		let nbs = grid.Neighbors(checkId)
+		for nb in nbs {
+			t.Assert(nb != checkId, "entity must never be its own neighbor")
+			let rev = grid.Neighbors(nb)
+			var found = false
+			for r in rev {
+				if r == checkId {
+					found = true
+					break
+				}
+			}
+			t.Assert(found, "AOI visibility must be symmetric")
+		}
+		checkId += 1
+	}
+
+	// Remove all 250 entities and verify zero leaked cells
+	var rem = 1
+	for rem <= 250 {
+		_ = grid.Leave(rem)
+		rem += 1
+	}
+	t.Assert(grid.Count() == 0 && grid.CellCount() == 0, "all 250 entities and cells must clean up to 0")
+
+	// Concurrent independent grids under --race (simulating 4 independent RoomEngine goroutines)
+	let wg = sync.WaitGroup.New()
+	let failed = box atomic.I64.New(0)
+	var room = 0
+	for room < 4 {
+		let rid = room
+		wg.Add(1)
+		_ = spawn {
+			defer {
+				wg.Done()
+			}
+			var g = AoiGrid.New(10)
+			var k = 1
+			for k <= 60 {
+				_ = g.Enter(k, (k + rid * 3) * 5 - 150, k * 2 - 60)
+				k += 1
+			}
+			var m = 1
+			for m <= 60 {
+				_ = g.Move(m, (m * 3 + rid) * 4 - 120, m * 5 - 100)
+				m += 1
+			}
+			if g.Count() != 60 {
+				_ = (*failed).FetchAdd(1)
+			}
+			var d = 1
+			for d <= 60 {
+				_ = g.Leave(d)
+				d += 1
+			}
+			if g.Count() != 0 || g.CellCount() != 0 {
+				_ = (*failed).FetchAdd(1)
+			}
+		}
+		room += 1
+	}
+	wg.Wait()
+	t.Assert((*failed).Load() == 0, "concurrent independent AoiGrid instances must pass race-free")
+}
