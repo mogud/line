@@ -8,6 +8,7 @@
 
 import core.atomic
 import line.core
+import std.io
 import std.net
 import std.strings
 import std.sync
@@ -42,10 +43,36 @@ fun ClampChunkBytes(n: I64) -> I64 {
 
 struct ReadState {
 	stream: net.TcpStream
+	scratch: List[U8]
 	buf: String
 	offset: I64
 	chunkBytes: I64
 	appliedTimeoutMs: I64
+}
+
+fun ResolveSocketAddr(host: String, port: I64, allowUnspecified: Bool) -> net.SocketAddr ! core.Error {
+	if allowUnspecified && (host.Len() == 0 || host == "0.0.0.0") {
+		return .Ok(net.SocketAddr.New(net.IpAddr.UnspecifiedV4(), port as U16))
+	}
+	if let .Some(ip) = net.IpAddr.Parse(host) {
+		return .Ok(net.SocketAddr.New(ip, port as U16))
+	}
+	let ips = match net.Resolve(host) {
+		.Ok(list) => list
+		.Err(e) => return .Err(core.Error.Retryable("resolve", "resolve host failed: " + e.ToString()))
+	}
+	if ips.Len() == 0 {
+		return .Err(core.Error.Retryable("resolve", "no addresses resolved for host: " + host))
+	}
+	.Ok(net.SocketAddr.New(ips[0], port as U16))
+}
+
+fun RecvChunk(var stream: net.TcpStream, scratch: List[U8], maxBytes: I64) -> String ! io.IoError {
+	var buf = scratch
+	buf.Clear()
+	let n = try stream.Read(buf, maxBytes)
+	if n <= 0 { return .Ok("") }
+	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
 struct WriteState {
@@ -78,13 +105,10 @@ def Conn {
 		if host.Len() == 0 || port <= 0 || port > 65535 {
 			return .Err(core.Error.Invalid("dial-addr", "invalid host or port"))
 		}
-		let ip = match net.ResolveHost(host) {
-			.Ok(addr) => addr
-			.Err(e) => return .Err(core.Error.Retryable("resolve", "resolve host failed: " + e))
-		}
-		let stream = match net.TcpStream.Connect(ip, port) {
+		let addr = try ResolveSocketAddr(host, port, false)
+		let stream = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ noDelay: true; keepAlive: true }) {
 			.Ok(s) => s
-			.Err(e) => return .Err(core.Error.Retryable("connect", "tcp connect failed: " + e))
+			.Err(e) => return .Err(core.Error.Retryable("connect", "tcp connect failed: " + e.ToString()))
 		}
 		.Ok(Conn.FromStream(stream, opts))
 	}
@@ -96,12 +120,13 @@ def Conn {
 		let chunk = ClampChunkBytes(opts.readChunkBytes)
 
 		var rStream = stream
-		rStream.SetReadTimeoutMs(rMs)
+		rStream.SetReadTimeout(time.Duration.FromMillis(rMs))
 		var wStream = stream
-		wStream.SetWriteTimeoutMs(wMs)
+		wStream.SetWriteTimeout(time.Duration.FromMillis(wMs))
 
 		let rState = ReadState{
 			stream: rStream
+			scratch: List[U8].New()
 			buf: ""
 			offset: 0
 			chunkBytes: chunk
@@ -177,14 +202,14 @@ def Conn {
 			}
 			let timeoutMs = (*self.writeTimeoutMs).Load()
 			if timeoutMs != st.appliedTimeoutMs {
-				st.stream.SetWriteTimeoutMs(timeoutMs)
+				st.stream.SetWriteTimeout(time.Duration.FromMillis(timeoutMs))
 				st.appliedTimeoutMs = timeoutMs
 			}
 			var pos = 0
 			let total = wire.Len()
 			for pos < total {
 				let chunk = if pos == 0 { wire } else { wire.Slice(pos, total) }
-				match st.stream.Send(chunk) {
+				match st.stream.Write(chunk.Bytes()) {
 					.Ok(n) => {
 						if n <= 0 {
 							(*self.healthy).Store(false)
@@ -195,7 +220,7 @@ def Conn {
 					}
 					.Err(e) => {
 						(*self.healthy).Store(false)
-						*result = .Some(core.Error.Retryable("write-io", e))
+						*result = .Some(core.Error.Retryable("write-io", e.ToString()))
 						return
 					}
 				}
@@ -222,17 +247,17 @@ def Conn {
 			}
 			let timeoutMs = (*self.readTimeoutMs).Load()
 			if timeoutMs != st.appliedTimeoutMs {
-				st.stream.SetReadTimeoutMs(timeoutMs)
+				st.stream.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
 				st.appliedTimeoutMs = timeoutMs
 			}
 
 			// Step 1: Ensure at least 4 bytes for the big-endian payload length header.
 			for st.buf.Len() - st.offset < 4 {
-				let chunk = match st.stream.Recv(st.chunkBytes) {
+				let chunk = match RecvChunk(var st.stream, st.scratch, st.chunkBytes) {
 					.Ok(c) => c
 					.Err(e) => {
 						(*self.healthy).Store(false)
-						*outErr = .Some(core.Error.Retryable("read-io", e))
+						*outErr = .Some(core.Error.Retryable("read-io", e.ToString()))
 						return
 					}
 				}
@@ -301,11 +326,11 @@ def Conn {
 				} else {
 					st.chunkBytes
 				}
-				let chunk = match st.stream.Recv(readSize) {
+				let chunk = match RecvChunk(var st.stream, st.scratch, readSize) {
 					.Ok(c) => c
 					.Err(e) => {
 						(*self.healthy).Store(false)
-						*outErr = .Some(core.Error.Retryable("read-io", e))
+						*outErr = .Some(core.Error.Retryable("read-io", e.ToString()))
 						return
 					}
 				}
@@ -393,19 +418,15 @@ def Server {
 			return .Err(core.Error.Invalid("server-port", "port must be 0..65535"))
 		}
 		let maxConns = if opts.maxConns < 1 { DEFAULT_MAX_CONNS } else { opts.maxConns }
-		let bindHost = if opts.host.Len() == 0 || opts.host == "0.0.0.0" {
-			"0.0.0.0"
-		} else {
-			match net.ResolveHost(opts.host) {
-				.Ok(addr) => addr
-				.Err(e) => return .Err(core.Error.Invalid("server-host", "resolve host failed: " + e))
-			}
+		let bindAddr = match ResolveSocketAddr(opts.host, opts.port, true) {
+			.Ok(addr) => addr
+			.Err(e) => return .Err(core.Error.Invalid("server-host", e.message))
 		}
-		let listener = match net.TcpListener.Listen(bindHost, opts.port) {
+		let listener = match net.TcpListener.Listen(bindAddr) {
 			.Ok(l) => l
-			.Err(e) => return .Err(core.Error.Retryable("listen", "tcp listen failed: " + e))
+			.Err(e) => return .Err(core.Error.Retryable("listen", "tcp listen failed: " + e.ToString()))
 		}
-		let actualPort = listener.Port()
+		let actualPort = listener.Port() as I64
 		var cleanOpts = opts
 		cleanOpts.maxConns = maxConns
 		cleanOpts.readChunkBytes = ClampChunkBytes(opts.readChunkBytes)

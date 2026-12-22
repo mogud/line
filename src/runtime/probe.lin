@@ -9,9 +9,11 @@
 
 import core.atomic
 import line.core
+import std.io
 import std.net
 import std.strings
 import std.sync
+import std.time
 
 /// Lightweight HTTP/1.1 probe listener for K8s liveness and readiness checks.
 pub struct ProbeServer {
@@ -30,18 +32,22 @@ fun FormatProbeResponse(status: String, body: String) -> String {
 }
 
 fun ParseRequestTarget(req: String) -> String {
-	let lineEnd = req.IndexOf("\r\n")
-	let firstLine = if lineEnd >= 0 { req.Slice(0, lineEnd) } else { req }
-	let sp1 = firstLine.IndexOf(" ")
-	if sp1 < 0 { return "" }
+	let firstLine = match req.IndexOf("\r\n") {
+		.Some(lineEnd) => req.Slice(0, lineEnd)
+		.None => req
+	}
+	let sp1 = match firstLine.IndexOf(" ") {
+		.Some(i) => i
+		.None => return ""
+	}
 	let afterMethod = firstLine.Slice(sp1 + 1, firstLine.Len())
-	let sp2 = afterMethod.IndexOf(" ")
-	let rawTarget = if sp2 >= 0 { afterMethod.Slice(0, sp2) } else { afterMethod }
-	let q = rawTarget.IndexOf("?")
-	if q >= 0 {
-		rawTarget.Slice(0, q)
-	} else {
-		rawTarget
+	let rawTarget = match afterMethod.IndexOf(" ") {
+		.Some(sp2) => afterMethod.Slice(0, sp2)
+		.None => afterMethod
+	}
+	match rawTarget.IndexOf("?") {
+		.Some(q) => rawTarget.Slice(0, q)
+		.None => rawTarget
 	}
 }
 
@@ -52,19 +58,27 @@ def ProbeServer {
 		if port < 0 || port > 65535 {
 			return .Err(core.Error.Invalid("probe-port", "port must be 0..65535"))
 		}
-		let bindHost = if host.Len() == 0 || host == "0.0.0.0" {
-			"0.0.0.0"
+		let bindIp = if host.Len() == 0 || host == "0.0.0.0" {
+			net.IpAddr.UnspecifiedV4()
 		} else {
-			match net.ResolveHost(host) {
-				.Ok(addr) => addr
-				.Err(e) => return .Err(core.Error.Invalid("probe-host", "resolve host failed: " + e))
+			match net.IpAddr.Parse(host) {
+				.Some(ip) => ip
+				.None => match net.Resolve(host) {
+					.Ok(addrs) => if addrs.Len() > 0 {
+						addrs[0]
+					} else {
+						return .Err(core.Error.Invalid("probe-host", "resolve host returned no addresses: " + host))
+					}
+					.Err(e) => return .Err(core.Error.Invalid("probe-host", "resolve host failed: " + e.ToString()))
+				}
 			}
 		}
-		let listener = match net.TcpListener.Listen(bindHost, port) {
+		let bindAddr = net.SocketAddr.New(bindIp, port as U16)
+		let listener = match net.TcpListener.Listen(bindAddr) {
 			.Ok(l) => l
-			.Err(e) => return .Err(core.Error.Retryable("probe-listen", "tcp listen failed: " + e))
+			.Err(e) => return .Err(core.Error.Retryable("probe-listen", "tcp listen failed: " + e.ToString()))
 		}
-		let actualPort = listener.Port()
+		let actualPort = listener.Port() as I64
 		let srv = ProbeServer{
 			listener: listener
 			closeMu: Mutex[?net.TcpListener].New(.Some(listener))
@@ -116,13 +130,15 @@ def ProbeServer {
 		defer {
 			s.Close()
 		}
-		s.SetReadTimeoutMs(2000)
-		s.SetWriteTimeoutMs(2000)
-		let req = match s.Recv(2048) {
-			.Ok(data) => data
+		s.SetReadTimeout(time.Duration.FromMillis(2000))
+		s.SetWriteTimeout(time.Duration.FromMillis(2000))
+		let buf: List[U8] = []
+		let n = match s.Read(buf, 2048) {
+			.Ok(got) => got
 			.Err(_) => return
 		}
-		if req.Len() == 0 { return }
+		if n <= 0 { return }
+		let req = String.FromBytes(buf.AsSlice())
 		let target = ParseRequestTarget(req)
 		let resp = if target == "/healthz" {
 			if self.health.IsLive() {
@@ -139,7 +155,7 @@ def ProbeServer {
 		} else {
 			FormatProbeResponse("404 Not Found", "not found\n")
 		}
-		_ = s.Send(resp)
+		_ = io.WriteString(var s, resp)
 	}
 
 	/// Stops accepting new probe requests, closes the listener, and waits for handlers.

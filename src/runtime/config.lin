@@ -34,7 +34,7 @@ pub fun EnvI64(key: String, fallback: I64) -> I64 ! core.Error {
 pub fun EnvBool(key: String, fallback: Bool) -> Bool ! core.Error {
 	match os.LookupEnv(key) {
 		.Some(v) => {
-			let lower = v.ToLower()
+			let lower = v.ToAsciiLower()
 			if lower.Len() == 0 { return .Ok(fallback) }
 			if lower == "1" || lower == "true" || lower == "yes" { return .Ok(true) }
 			if lower == "0" || lower == "false" || lower == "no" { return .Ok(false) }
@@ -429,7 +429,7 @@ def HealthState {
 // ---------------------------------------------------------------------------
 
 fun IsSensitiveKey(key: String) -> Bool {
-	let lower = key.ToLower()
+	let lower = key.ToAsciiLower()
 	lower.Contains("password") || lower.Contains("pwd") || lower.Contains("secret") || lower.Contains("token") || lower.Contains("auth") || lower.Contains("credential") || lower.Contains("dsn") || lower.Contains("uri") || lower.Contains("url") || lower.Contains("apikey") || lower.Contains("api_key") || lower.Contains("cookie") || lower.Contains("jwt")
 }
 

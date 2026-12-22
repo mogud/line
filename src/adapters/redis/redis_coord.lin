@@ -131,6 +131,7 @@ fun IsConnPoisoned(err: redis.RedisError) -> Bool {
 
 fun MapRedisError(err: redis.RedisError) -> core.Error {
 	match err.kind {
+		.Busy => core.Error.Busy("redis-busy", err.ToString())
 		.InvalidArgument => core.Error.Invalid("redis-invalid", err.ToString())
 		.Io | .Incomplete => core.Error.Retryable("redis-io", err.ToString())
 		.Closed | .Protocol | .Server | .TypeMismatch => core.Error.Internal("redis-error", err.ToString())
@@ -213,10 +214,11 @@ def ConnPool {
 				return
 			}
 			for s.idle.Len() > 0 {
-				let c = s.idle.Pop()
-				if !c.IsClosed() {
-					*existing = .Some(c)
-					return
+				if let .Some(c) = s.idle.Pop() {
+					if !c.IsClosed() {
+						*existing = .Some(c)
+						return
+					}
 				}
 			}
 		})
@@ -277,7 +279,9 @@ def ConnPool {
 			if s.closed { return }
 			s.closed = true
 			for s.idle.Len() > 0 {
-				toClose.Push(s.idle.Pop())
+				if let .Some(c) = s.idle.Pop() {
+					toClose.Push(c)
+				}
 			}
 		})
 		for c in toClose {

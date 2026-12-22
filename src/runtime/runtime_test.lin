@@ -5,6 +5,7 @@
 import core.atomic
 import line.core
 import line.transport
+import std.io
 import std.net
 import std.testing
 import std.time
@@ -1004,27 +1005,25 @@ fun TestSceneHostReconnectPreservesNewStream(t: ^testing.Test) {
 }
 
 fun HttpGetRaw(port: I64, path: String) -> String ! core.Error {
-	let ip = match net.ResolveHost("127.0.0.1") {
-		.Ok(a) => a
-		.Err(e) => return .Err(core.Error.Internal("resolve", e))
-	}
-	var s = match net.TcpStream.Connect(ip, port) {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	var s = match net.TcpStream.Connect(addr) {
 		.Ok(c) => c
-		.Err(e) => return .Err(core.Error.Internal("connect", e))
+		.Err(e) => return .Err(core.Error.Internal("connect", e.ToString()))
 	}
 	defer {
 		s.Close()
 	}
-	s.SetReadTimeoutMs(2000)
-	s.SetWriteTimeoutMs(2000)
+	s.SetReadTimeout(time.Duration.FromMillis(2000))
+	s.SetWriteTimeout(time.Duration.FromMillis(2000))
 	let req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-	match s.Send(req) {
+	match io.WriteString(var s, req) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(core.Error.Internal("send", e))
+		.Err(e) => return .Err(core.Error.Internal("send", e.ToString()))
 	}
-	match s.Recv(1024) {
-		.Ok(resp) => .Ok(resp)
-		.Err(e) => .Err(core.Error.Internal("recv", e))
+	let buf: List[U8] = []
+	match s.Read(buf, 1024) {
+		.Ok(_) => .Ok(String.FromBytes(buf.AsSlice()))
+		.Err(e) => .Err(core.Error.Internal("recv", e.ToString()))
 	}
 }
 

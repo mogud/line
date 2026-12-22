@@ -49,11 +49,27 @@ pub struct SettlementPayload {
 
 // --- Strict JSON helpers ---
 
+pub struct JsonField {
+	pub key: String
+	pub val: json.JsonValue
+}
+
+pub fun JObj(fields: List[JsonField]) -> json.JsonValue {
+	let m: Map[String, json.JsonValue] = [:]
+	for f in fields {
+		m.Set(f.key, f.val)
+	}
+	json.JsonValue.Obj(m)
+}
+
 pub fun ParseJsonObject(raw: String) -> json.JsonValue ! core.Error {
 	if raw.Len() == 0 {
 		return .Err(core.Error.Invalid("json-empty", "expected JSON object"))
 	}
-	let v = *json.JsonValue.Parse(raw)
+	let v = match json.JsonValue.Parse(raw) {
+		.Ok(parsed) => parsed
+		.Err(e) => return .Err(core.Error.Invalid("json-parse", e.ToString()))
+	}
 	match v {
 		.Obj(_) => .Ok(v)
 		_ => .Err(core.Error.Invalid("json-object", "expected JSON object"))
@@ -61,41 +77,41 @@ pub fun ParseJsonObject(raw: String) -> json.JsonValue ! core.Error {
 }
 
 pub fun ReqInt(obj: json.JsonValue, key: String) -> I64 ! core.Error {
-	match *obj.Get(key) {
-		.Int(n) => .Ok(n)
-		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int field: " + key))
+	match obj.GetInt(key) {
+		.Some(n) => .Ok(n)
+		.None => .Err(core.Error.Invalid("json-field", "missing or invalid int field: " + key))
 	}
 }
 
 pub fun ReqStr(obj: json.JsonValue, key: String) -> String ! core.Error {
-	match *obj.Get(key) {
-		.Str(s) => .Ok(s)
-		_ => .Err(core.Error.Invalid("json-field", "missing or invalid string field: " + key))
+	match obj.GetStr(key) {
+		.Some(s) => .Ok(s)
+		.None => .Err(core.Error.Invalid("json-field", "missing or invalid string field: " + key))
 	}
 }
 
 pub fun ReqIntList(obj: json.JsonValue, key: String) -> List[I64] ! core.Error {
-	match *obj.Get(key) {
-		.Arr(items) => {
+	match obj.GetArr(key) {
+		.Some(items) => {
 			let out: List[I64] = []
 			for item in items {
-				match *item {
+				match item {
 					.Int(n) => out.Push(n)
 					_ => return .Err(core.Error.Invalid("json-field", "non-int element in array: " + key))
 				}
 			}
 			.Ok(out)
 		}
-		_ => .Err(core.Error.Invalid("json-field", "missing or invalid int array: " + key))
+		.None => .Err(core.Error.Invalid("json-field", "missing or invalid int array: " + key))
 	}
 }
 
-pub fun IntListToJson(items: List[I64]) -> ^json.JsonValue {
-	let arr: List[^json.JsonValue] = []
+pub fun IntListToJson(items: List[I64]) -> json.JsonValue {
+	let arr: List[json.JsonValue] = []
 	for v in items {
-		arr.Push(box json.JsonValue.Int(v))
+		arr.Push(json.JsonValue.Int(v))
 	}
-	box json.JsonValue.Arr(arr)
+	json.JsonValue.Arr(arr)
 }
 
 pub fun CloneIntList(items: List[I64]) -> List[I64] {
@@ -112,7 +128,7 @@ pub fun PlayerCodec() -> core.EntityCodec[Player] {
 	core.EntityCodec[Player]{
 		kind: KIND_PLAYER
 		encode: (p) => {
-			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(p.id) }, json.JsonEntry{ key: "gold"; val: box json.JsonValue.Int(p.gold) }, json.JsonEntry{ key: "tickets"; val: box json.JsonValue.Int(p.tickets) }, json.JsonEntry{ key: "wins"; val: box json.JsonValue.Int(p.wins) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(p.guildId) }])
+			let obj = JObj([JsonField{ key: "id"; val: json.JsonValue.Int(p.id) }, JsonField{ key: "gold"; val: json.JsonValue.Int(p.gold) }, JsonField{ key: "tickets"; val: json.JsonValue.Int(p.tickets) }, JsonField{ key: "wins"; val: json.JsonValue.Int(p.wins) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(p.guildId) }])
 			.Ok(obj.Stringify())
 		}
 		decode: (raw) => {
@@ -139,7 +155,7 @@ pub fun GuildCodec() -> core.EntityCodec[Guild] {
 	core.EntityCodec[Guild]{
 		kind: KIND_GUILD
 		encode: (g) => {
-			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(g.id) }, json.JsonEntry{ key: "name"; val: box json.JsonValue.Str(g.name) }, json.JsonEntry{ key: "treasury"; val: box json.JsonValue.Int(g.treasury) }, json.JsonEntry{ key: "matchesStarted"; val: box json.JsonValue.Int(g.matchesStarted) }, json.JsonEntry{ key: "bossKills"; val: box json.JsonValue.Int(g.bossKills) }])
+			let obj = JObj([JsonField{ key: "id"; val: json.JsonValue.Int(g.id) }, JsonField{ key: "name"; val: json.JsonValue.Str(g.name) }, JsonField{ key: "treasury"; val: json.JsonValue.Int(g.treasury) }, JsonField{ key: "matchesStarted"; val: json.JsonValue.Int(g.matchesStarted) }, JsonField{ key: "bossKills"; val: json.JsonValue.Int(g.bossKills) }])
 			.Ok(obj.Stringify())
 		}
 		decode: (raw) => {
@@ -166,7 +182,7 @@ pub fun MatchRecordCodec() -> core.EntityCodec[MatchRecord] {
 	core.EntityCodec[MatchRecord]{
 		kind: KIND_MATCH
 		encode: (m) => {
-			let obj = json.JsonValue.Obj([json.JsonEntry{ key: "id"; val: box json.JsonValue.Int(m.id) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(m.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(m.players) }, json.JsonEntry{ key: "status"; val: box json.JsonValue.Str(m.status) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(m.rewardGold) }])
+			let obj = JObj([JsonField{ key: "id"; val: json.JsonValue.Int(m.id) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(m.guildId) }, JsonField{ key: "players"; val: IntListToJson(m.players) }, JsonField{ key: "status"; val: json.JsonValue.Str(m.status) }, JsonField{ key: "rewardGold"; val: json.JsonValue.Int(m.rewardGold) }])
 			.Ok(obj.Stringify())
 		}
 		decode: (raw) => {
@@ -192,7 +208,7 @@ pub fun MatchRecordCodec() -> core.EntityCodec[MatchRecord] {
 // --- Settlement Payload Codec ---
 
 pub fun EncodeSettlement(s: SettlementPayload) -> String {
-	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "matchId"; val: box json.JsonValue.Int(s.matchId) }, json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(s.guildId) }, json.JsonEntry{ key: "players"; val: IntListToJson(s.players) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(s.rewardGold) }, json.JsonEntry{ key: "reason"; val: box json.JsonValue.Str(s.reason) }])
+	let obj = JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(s.matchId) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(s.guildId) }, JsonField{ key: "players"; val: IntListToJson(s.players) }, JsonField{ key: "rewardGold"; val: json.JsonValue.Int(s.rewardGold) }, JsonField{ key: "reason"; val: json.JsonValue.Str(s.reason) }])
 	obj.Stringify()
 }
 

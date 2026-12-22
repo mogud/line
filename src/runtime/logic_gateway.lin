@@ -33,20 +33,24 @@ struct LineTriple {
 
 /// Splits `"head\ntail"` on the first newline (`\n`).
 fun SplitFirstLine(s: String) -> LinePair {
-	let idx = s.IndexOf("\n")
-	if idx < 0 { return LinePair{ head: s; tail: "" } }
-	LinePair{ head: s.Slice(0, idx); tail: s.Slice(idx + 1, s.Len()) }
+	match s.IndexOf("\n") {
+		.Some(idx) => LinePair{ head: s.Slice(0, idx); tail: s.Slice(idx + 1, s.Len()) }
+		.None => LinePair{ head: s; tail: "" }
+	}
 }
 
 /// Splits `"a\nb\nc"` on the first two newlines (`\n`).
 fun ParseThreeLines(s: String) -> LineTriple {
-	let i1 = s.IndexOf("\n")
-	if i1 < 0 { return LineTriple{ a: s; b: ""; c: "" } }
+	let i1 = match s.IndexOf("\n") {
+		.Some(i) => i
+		.None => return LineTriple{ a: s; b: ""; c: "" }
+	}
 	let a = s.Slice(0, i1)
 	let rest = s.Slice(i1 + 1, s.Len())
-	let i2 = rest.IndexOf("\n")
-	if i2 < 0 { return LineTriple{ a: a; b: rest; c: "" } }
-	LineTriple{ a: a; b: rest.Slice(0, i2); c: rest.Slice(i2 + 1, rest.Len()) }
+	match rest.IndexOf("\n") {
+		.Some(i2) => LineTriple{ a: a; b: rest.Slice(0, i2); c: rest.Slice(i2 + 1, rest.Len()) }
+		.None => LineTriple{ a: a; b: rest; c: "" }
+	}
 }
 
 /// Parses `"host:port"` into `HostPort`.

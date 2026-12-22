@@ -14,19 +14,19 @@ struct TcpPair {
 }
 
 fun MakeTcpPair(t: ^testing.Test) -> ?TcpPair {
-	var ln = match net.TcpListener.Listen("127.0.0.1", 0) {
+	var ln = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
 		.Ok(l) => l
 		.Err(e) => {
-			t.Fail("TcpListener.Listen failed: " + e)
+			t.Fail("TcpListener.Listen failed: " + e.ToString())
 			return .None
 		}
 	}
 	let port = ln.Port()
-	let client = match net.TcpStream.Connect("127.0.0.1", port) {
+	let client = match net.TcpStream.Connect(net.SocketAddr.New(net.IpAddr.LocalhostV4(), port)) {
 		.Ok(s) => s
 		.Err(e) => {
 			ln.Close()
-			t.Fail("TcpStream.Connect failed: " + e)
+			t.Fail("TcpStream.Connect failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -36,7 +36,7 @@ fun MakeTcpPair(t: ^testing.Test) -> ?TcpPair {
 			var c = client
 			c.Close()
 			ln.Close()
-			t.Fail("TcpListener.Accept failed: " + e)
+			t.Fail("TcpListener.Accept failed: " + e.ToString())
 			return .None
 		}
 	}
@@ -45,10 +45,11 @@ fun MakeTcpPair(t: ^testing.Test) -> ?TcpPair {
 }
 
 fun SendAllRaw(s: net.TcpStream, data: String) -> Bool {
+	var raw = s
 	var pos = 0
 	for pos < data.Len() {
 		let chunk = if pos == 0 { data } else { data.Slice(pos, data.Len()) }
-		match s.Send(chunk) {
+		match raw.Write(chunk.Bytes()) {
 			.Ok(n) => {
 				if n <= 0 { return false }
 				pos += n

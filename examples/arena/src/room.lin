@@ -15,18 +15,18 @@ struct BossRoomState {
 }
 
 fun EncodeRoomSnapshot(st: ^BossRoomState, slot: I64) -> String {
-	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "roomId"; val: box json.JsonValue.Int(st.roomId) }, json.JsonEntry{ key: "slot"; val: box json.JsonValue.Int(slot) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(st.bossHp) }, json.JsonEntry{ key: "maxBossHp"; val: box json.JsonValue.Int(st.maxBossHp) }])
+	let obj = JObj([JsonField{ key: "roomId"; val: json.JsonValue.Int(st.roomId) }, JsonField{ key: "slot"; val: json.JsonValue.Int(slot) }, JsonField{ key: "bossHp"; val: json.JsonValue.Int(st.bossHp) }, JsonField{ key: "maxBossHp"; val: json.JsonValue.Int(st.maxBossHp) }])
 	obj.Stringify()
 }
 
 fun EncodeAttackAck(st: ^BossRoomState, playerId: I64, seq: I64, damage: I64) -> String {
 	let totalDmg = st.damageByPlayer.Get(playerId) ?? 0
-	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "roomId"; val: box json.JsonValue.Int(st.roomId) }, json.JsonEntry{ key: "playerId"; val: box json.JsonValue.Int(playerId) }, json.JsonEntry{ key: "seq"; val: box json.JsonValue.Int(seq) }, json.JsonEntry{ key: "damage"; val: box json.JsonValue.Int(damage) }, json.JsonEntry{ key: "totalDamage"; val: box json.JsonValue.Int(totalDmg) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(st.bossHp) }])
+	let obj = JObj([JsonField{ key: "roomId"; val: json.JsonValue.Int(st.roomId) }, JsonField{ key: "playerId"; val: json.JsonValue.Int(playerId) }, JsonField{ key: "seq"; val: json.JsonValue.Int(seq) }, JsonField{ key: "damage"; val: json.JsonValue.Int(damage) }, JsonField{ key: "totalDamage"; val: json.JsonValue.Int(totalDmg) }, JsonField{ key: "bossHp"; val: json.JsonValue.Int(st.bossHp) }])
 	obj.Stringify()
 }
 
 pub fun EncodeAttackInput(damage: I64) -> String {
-	let obj = json.JsonValue.Obj([json.JsonEntry{ key: "action"; val: box json.JsonValue.Str("attack") }, json.JsonEntry{ key: "damage"; val: box json.JsonValue.Int(damage) }])
+	let obj = JObj([JsonField{ key: "action"; val: json.JsonValue.Str("attack") }, JsonField{ key: "damage"; val: json.JsonValue.Int(damage) }])
 	obj.Stringify()
 }
 

@@ -10,6 +10,7 @@ import line.adapters.memory
 import line.core
 import line.runtime
 import line.transport
+import std.io
 import std.json
 import std.net
 import std.testing
@@ -31,32 +32,30 @@ fun SendLogicQuery(conn: transport.Conn, reqId: I64, queryName: String, payload:
 }
 
 fun HttpGetProbe(port: I64, path: String) -> String ! core.Error {
-	let ip = match net.ResolveHost("127.0.0.1") {
-		.Ok(a) => a
-		.Err(e) => return .Err(core.Error.Internal("resolve", e))
-	}
-	var s = match net.TcpStream.Connect(ip, port) {
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	var s = match net.TcpStream.Connect(addr) {
 		.Ok(c) => c
-		.Err(e) => return .Err(core.Error.Internal("connect", e))
+		.Err(e) => return .Err(core.Error.Internal("connect", e.ToString()))
 	}
 	defer {
 		s.Close()
 	}
-	s.SetReadTimeoutMs(2000)
-	s.SetWriteTimeoutMs(2000)
+	s.SetReadTimeout(time.Duration.FromMillis(2000))
+	s.SetWriteTimeout(time.Duration.FromMillis(2000))
 	let req = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-	match s.Send(req) {
+	match io.WriteString(var s, req) {
 		.Ok(_) => {}
-		.Err(e) => return .Err(core.Error.Internal("send", e))
+		.Err(e) => return .Err(core.Error.Internal("send", e.ToString()))
 	}
-	match s.Recv(1024) {
-		.Ok(resp) => .Ok(resp)
-		.Err(e) => .Err(core.Error.Internal("recv", e))
+	let buf: List[U8] = []
+	match s.Read(buf, 1024) {
+		.Ok(_) => .Ok(String.FromBytes(buf.AsSlice()))
+		.Err(e) => .Err(core.Error.Internal("recv", e.ToString()))
 	}
 }
 
 fun EncodeRoomMeta(guildId: I64, bossHp: I64, rewardGold: I64) -> String {
-	json.JsonValue.Obj([json.JsonEntry{ key: "guildId"; val: box json.JsonValue.Int(guildId) }, json.JsonEntry{ key: "bossHp"; val: box json.JsonValue.Int(bossHp) }, json.JsonEntry{ key: "rewardGold"; val: box json.JsonValue.Int(rewardGold) }]).Stringify()
+	JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "bossHp"; val: json.JsonValue.Int(bossHp) }, JsonField{ key: "rewardGold"; val: json.JsonValue.Int(rewardGold) }]).Stringify()
 }
 
 fun LoadPlayerFromStore(ms: memory.MemoryStore, playerId: I64) -> ?Player {
