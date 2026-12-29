@@ -55,7 +55,11 @@ fun HttpGetProbe(port: I64, path: String) -> String ! core.Error {
 }
 
 fun EncodeRoomMeta(guildId: I64, bossHp: I64, rewardGold: I64) -> String {
-	JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "bossHp"; val: json.JsonValue.Int(bossHp) }, JsonField{ key: "rewardGold"; val: json.JsonValue.Int(rewardGold) }]).Stringify()
+	JObj([
+		JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+		JsonField{ key: "bossHp"; val: json.Value.Int(bossHp) },
+		JsonField{ key: "rewardGold"; val: json.Value.Int(rewardGold) },
+	]).Stringify()
 }
 
 fun LoadPlayerFromStore(ms: memory.MemoryStore, playerId: I64) -> ?Player {
@@ -122,7 +126,10 @@ fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(p1.id == 1 && p1.gold == 500 && p1.tickets == 2 && p1.wins == 3 && p1.guildId == 10, "player round-trip mismatch")
+	t.Assert(
+		p1.id == 1 && p1.gold == 500 && p1.tickets == 2 && p1.wins == 3 && p1.guildId == 10,
+		"player round-trip mismatch",
+	)
 
 	let gc = GuildCodec()
 	let g0 = Guild{
@@ -146,7 +153,10 @@ fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(g1.id == 10 && g1.name == "IronVanguard" && g1.treasury == 40 && g1.bossKills == 1, "guild round-trip mismatch")
+	t.Assert(
+		g1.id == 10 && g1.name == "IronVanguard" && g1.treasury == 40 && g1.bossKills == 1,
+		"guild round-trip mismatch",
+	)
 
 	let mc = MatchRecordCodec()
 	let m0 = MatchRecord{
@@ -175,7 +185,7 @@ fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(b1.epoch == 1 && b1.snapshot.Contains("\"bossHp\":60"), "initial room snapshot mismatch")
+	t.Assert(b1.epoch == 1 && b1.snapshot.Contains(#""bossHp":60"#), "initial room snapshot mismatch")
 
 	match room.Input(101, b1.epoch, 0, EncodeAttackInput(10)) {
 		.Ok(_) => t.Fail("seq=0 must fail")
@@ -183,7 +193,7 @@ fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
 	}
 	_ = match room.Input(101, b1.epoch, 1, EncodeAttackInput(60)) {
 		.Ok(.Some(ack)) => {
-			t.Assert(ack.Contains("\"bossHp\":0"), "bossHp should reach 0")
+			t.Assert(ack.Contains(#""bossHp":0"#), "bossHp should reach 0")
 		}
 		_ => t.Fail("expected attack ack")
 	}
@@ -191,7 +201,10 @@ fun TestArenaCodecsAndRoomStateMachine(t: ^testing.Test) {
 		.Some(out) => {
 			t.Assert(room.IsSealed() && out.reason == "boss_defeated", "room should seal on boss defeat")
 			match DecodeSettlement(out.settlementPayload) {
-				.Ok(s) => t.Assert(s.matchId == 501 && s.guildId == 10 && s.rewardGold == 200 && s.players.Len() == 2, "settlement payload mismatch")
+				.Ok(s) => t.Assert(
+					s.matchId == 501 && s.guildId == 10 && s.rewardGold == 200 && s.players.Len() == 2,
+					"settlement payload mismatch",
+				)
 				.Err(e) => t.Fail("DecodeSettlement: " + e.ToString())
 			}
 		}
@@ -299,9 +312,13 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		NewArenaRoom(res.roomId, guildId, res.players, bossHp, rewardGold, 20, 5000)
 	}
 
-	let host = match runtime.SceneHost.Start(hostCfg, coord, roomFactory, (outcome) => {
+	let hostResult = runtime.SceneHost.Start(hostCfg, coord, roomFactory) { outcome =>
 		let s = try DecodeSettlement(outcome.settlementPayload)
-		let actorId = if s.players.Len() > 0 { s.players[0] } else { outcome.roomId }
+		let actorId = if s.players.Len() > 0 {
+			s.players[0]
+		} else {
+			outcome.roomId
+		}
 		let settleReqId = 900000 + outcome.roomId
 		let rec = try sched.SubmitCommand(actorId, settleReqId, CMD_SETTLE_MATCH, outcome.settlementPayload)
 		if !rec.ok && rec.errorCode != "already-settled" {
@@ -309,7 +326,8 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		}
 		(*settleDelivered).Store(true)
 		.Ok(.())
-	}) {
+	}
+	let host = match hostResult {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail("SceneHost.Start: " + e.ToString())
@@ -384,23 +402,26 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 
 	// Buy tickets (Player + Guild) & gift ticket (Player 101 -> Player 102).
 	match SendLogicCmd(p1Logic, 3, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 3)) {
-		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"tickets\":3"), "buy_ticket failed: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains(#""tickets":3"#), "buy_ticket failed: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match SendLogicCmd(p1Logic, 4, CMD_GIFT_TICKET, EncodeGiftTicketReq(102, 1)) {
-		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"receiverTickets\":1"), "gift_ticket failed: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains(#""receiverTickets":1"#), "gift_ticket failed: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// Rejected business command must roll back cleanly without mutating Player(102).
 	match SendLogicCmd(p2Logic, 2, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 10)) {
-		.Ok(f) => t.Assert(f.kind == "err" && f.body.Contains("insufficient-gold"), "expected insufficient-gold, got: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "err" && f.body.Contains("insufficient-gold"),
+			"expected insufficient-gold, got: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// Start match across ALL 3 entity kinds (Player(101), Player(102), Guild(10), MatchRecord(501))!
 	match SendLogicCmd(p1Logic, 5, CMD_START_MATCH, EncodeStartMatchReq(501, 10, [101, 102], DEFAULT_MATCH_REWARD)) {
-		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains("\"status\":\"active\""), "start_match failed: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "ok" && f.body.Contains(#""status":"active""#), "start_match failed: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -408,7 +429,12 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 	match SendLogicQuery(p1Logic, 50, QRY_GET_PROFILE, EncodeGetProfileReq(10)) {
 		.Ok(f) => {
 			t.Assert(f.kind == "ok" && f.id == 50, "get_profile query failed: " + f.kind + " " + f.body)
-			t.Assert(f.body.Contains("\"gold\":350") && f.body.Contains("\"tickets\":1") && f.body.Contains("\"guildName\":\"IronVanguard\"") && f.body.Contains("\"guildTreasury\":30"), "get_profile mismatch: " + f.body)
+			t.Assert(
+				f.body.Contains(#""gold":350"#) && f.body.Contains(#""tickets":1"#) &&
+					f.body.Contains(#""guildName":"IronVanguard""#) &&
+					f.body.Contains(#""guildTreasury":30"#),
+				"get_profile mismatch: " + f.body,
+			)
 		}
 		.Err(e) => t.Fail("get_profile err: " + e.ToString())
 	}
@@ -465,7 +491,10 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p1Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "bound" && f.body.Contains("\"bossHp\":100"), "p1 bound failed: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "bound" && f.body.Contains(#""bossHp":100"#),
+			"p1 bound failed: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -478,7 +507,10 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p2Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "bound" && f.body.Contains("\"bossHp\":100"), "p2 bound failed: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "bound" && f.body.Contains(#""bossHp":100"#),
+			"p2 bound failed: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -487,7 +519,7 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 	_ = spawn {
 		match SendLogicCmd(p1Logic, 6, CMD_BUY_TICKET, EncodeBuyTicketReq(10, 1)) {
 			.Ok(f) => {
-				_ = concurrentLogicOk.TrySend(f.kind == "ok" && f.body.Contains("\"tickets\":2"))
+				_ = concurrentLogicOk.TrySend(f.kind == "ok" && f.body.Contains(#""tickets":2"#))
 			}
 			.Err(_) => {
 				_ = concurrentLogicOk.TrySend(false)
@@ -500,7 +532,7 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p1Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":60"), "p1 hit 1 mismatch: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains(#""bossHp":60"#), "p1 hit 1 mismatch: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -509,7 +541,7 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p2Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":25"), "p2 hit 1 mismatch: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains(#""bossHp":25"#), "p2 hit 1 mismatch: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -545,7 +577,10 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p2Scene2.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "bound" && f.body.StartsWith("2\n") && f.body.Contains("\"bossHp\":25"), "p2 reconnect bound failed: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "bound" && f.body.StartsWith("2\n") && f.body.Contains(#""bossHp":25"#),
+			"p2 reconnect bound failed: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	p2Scene.Close()
@@ -557,15 +592,21 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p2Scene2.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains("\"bossHp\":0"), "fatal hit state mismatch: " + f.body)
+		.Ok(f) => t.Assert(f.kind == "state" && f.body.Contains(#""bossHp":0"#), "fatal hit state mismatch: " + f.body)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p2Scene2.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p2 reconnect sealed frame mismatch: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "sealed" && f.body.Contains("boss_defeated"),
+			"p2 reconnect sealed frame mismatch: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match p1Scene.ReadFrame() {
-		.Ok(f) => t.Assert(f.kind == "sealed" && f.body.Contains("boss_defeated"), "p1 sealed frame mismatch: " + f.kind + " " + f.body)
+		.Ok(f) => t.Assert(
+			f.kind == "sealed" && f.body.Contains("boss_defeated"),
+			"p1 sealed frame mismatch: " + f.kind + " " + f.body,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
@@ -630,14 +671,20 @@ fun TestArenaEndToEndDualChannel(t: ^testing.Test) {
 
 	// Verify transactional outbox recorded lifecycle events.
 	match store.FetchOutbox(1, 32) {
-		.Ok(recs) => t.Assert(recs.Len() >= 5, "expected at least 5 outbox records (2 buys, 1 start, 1 settle, 2 rewards)")
+		.Ok(recs) => t.Assert(
+			recs.Len() >= 5,
+			"expected at least 5 outbox records (2 buys, 1 start, 1 settle, 2 rewards)",
+		)
 		.Err(e) => t.Fail("FetchOutbox: " + e.ToString())
 	}
 
 	// Drain scheduler and verify ProbeServer flips /readyz -> 503 while /healthz remains 200.
 	sched.Drain("probe-check")
 	match HttpGetProbe(probe.Port(), "/readyz") {
-		.Ok(resp) => t.Assert(resp.Contains("503 Service Unavailable"), "expected /readyz 503 after drain, got: " + resp)
+		.Ok(resp) => t.Assert(
+			resp.Contains("503 Service Unavailable"),
+			"expected /readyz 503 after drain, got: " + resp,
+		)
 		.Err(e) => t.Fail("GET /readyz after drain failed: " + e.ToString())
 	}
 	match HttpGetProbe(probe.Port(), "/healthz") {

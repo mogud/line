@@ -67,7 +67,7 @@ fun TestMemoryStoreEpochFencing(t: ^testing.Test) {
 		body: ""
 	}
 	let keys = [core.EntityKey.New("player", 100)]
-	match store.ExecuteTx(staleIntent, keys, (_ctx) => .Ok("pong")) {
+	match store.ExecuteTx(staleIntent, keys, _ctx => .Ok("pong")) {
 		.Ok(_) => t.Fail("expected stale epoch to be fenced")
 		.Err(e) => ExpectErrKind(t, e, .Fenced, "stale-epoch")
 	}
@@ -104,7 +104,7 @@ fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
 	}
 
 	let execCount = box 0
-	let res1 = match store.ExecuteTx(intent, keys, (ctx) => {
+	let firstTx = store.ExecuteTx(intent, keys) { ctx =>
 		*execCount += 1
 		try ctx.PutRaw(pKey, "gold=90")
 		try ctx.PutRaw(gKey, "treasury=10")
@@ -112,7 +112,8 @@ fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
 		try ctx.EmitPlayerEvent(11, "gift_notify", "from=10")
 		try ctx.EmitOutbox("billing", "player=10;amount=10")
 		.Ok("bought")
-	}) {
+	}
+	let res1 = match firstTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("tx1 failed: " + e.ToString())
@@ -143,10 +144,11 @@ fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
 	}
 
 	// Idempotent replay: must NOT invoke run(ctx), must return replayed=true AND playerEvents.
-	let res2 = match store.ExecuteTx(intent, keys, (_ctx) => {
+	let secondTx = store.ExecuteTx(intent, keys) { _ctx =>
 		*execCount += 1
 		.Ok("should-not-run")
-	}) {
+	}
+	let res2 = match secondTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("replay failed: " + e.ToString())
@@ -156,13 +158,16 @@ fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
 	t.Assert(res2.replayed, "tx2 should be replayed")
 	t.Assert(res2.receipt.ok, "tx2 receipt ok")
 	t.Assert(res2.receipt.reply == "bought", "tx2 reply mismatch")
-	t.Assert(res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10", "tx2 playerEvents replay mismatch")
+	t.Assert(
+		res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10",
+		"tx2 playerEvents replay mismatch",
+	)
 	t.Assert(*execCount == 1, "replay must not re-execute run(ctx)")
 
 	// Reusing (actorId, requestId) with different body must fail with id-reused.
 	var badBodyIntent = intent
 	badBodyIntent.body = "tier=platinum"
-	match store.ExecuteTx(badBodyIntent, keys, (_ctx) => .Ok("nope")) {
+	match store.ExecuteTx(badBodyIntent, keys, _ctx => .Ok("nope")) {
 		.Ok(_) => t.Fail("expected id-reused error on body mismatch")
 		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
 	}
@@ -170,7 +175,7 @@ fun TestMemoryStoreMultiEntityIdempotencyAndEvents(t: ^testing.Test) {
 	// Reusing (actorId, requestId) with different command must fail with id-reused.
 	var badCmdIntent = intent
 	badCmdIntent.command = "refund_pass"
-	match store.ExecuteTx(badCmdIntent, keys, (_ctx) => .Ok("nope")) {
+	match store.ExecuteTx(badCmdIntent, keys, _ctx => .Ok("nope")) {
 		.Ok(_) => t.Fail("expected id-reused error on command mismatch")
 		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
 	}
@@ -228,11 +233,12 @@ fun TestMemoryStoreRejectionRollbackAndAbort(t: ^testing.Test) {
 		command: "init"
 		body: ""
 	}
-	_ = match store.ExecuteTx(seedIntent, keys, (ctx) => {
+	let seedTx = store.ExecuteTx(seedIntent, keys) { ctx =>
 		try ctx.PutRaw(pKey, "gold=5")
 		try ctx.PutRaw(gKey, "members=1")
 		.Ok("ok")
-	}) {
+	}
+	_ = match seedTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -250,13 +256,14 @@ fun TestMemoryStoreRejectionRollbackAndAbort(t: ^testing.Test) {
 		command: "spend"
 		body: "100"
 	}
-	let rejRes = match store.ExecuteTx(rejIntent, keys, (ctx) => {
+	let rejectedTx = store.ExecuteTx(rejIntent, keys) { ctx =>
 		try ctx.PutRaw(pKey, "gold=-95")
 		try ctx.PutRaw(gKey, "members=2")
 		try ctx.EmitPlayerEvent(50, "nope", "x")
 		try ctx.EmitOutbox("audit", "should-not-commit")
 		.Err(core.Error.Rejected("insufficient-gold", "not enough gold"))
-	}) {
+	}
+	let rejRes = match rejectedTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("expected rejected receipt, got err: " + e.ToString())
@@ -287,14 +294,17 @@ fun TestMemoryStoreRejectionRollbackAndAbort(t: ^testing.Test) {
 	t.Assert(outbox.Len() == 0, "outbox should be empty on rejection")
 
 	// Replaying the rejected request returns the rejected receipt.
-	let rejReplay = match store.ExecuteTx(rejIntent, keys, (_ctx) => .Ok("must-not-run")) {
+	let rejReplay = match store.ExecuteTx(rejIntent, keys, _ctx => .Ok("must-not-run")) {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e.ToString())
 			return
 		}
 	}
-	t.Assert(rejReplay.replayed && !rejReplay.receipt.ok && rejReplay.receipt.errorCode == "insufficient-gold", "rejected replay mismatch")
+	t.Assert(
+		rejReplay.replayed && !rejReplay.receipt.ok && rejReplay.receipt.errorCode == "insufficient-gold",
+		"rejected replay mismatch",
+	)
 
 	// Non-rejected error aborts WITHOUT storing a receipt so retry succeeds.
 	let retryIntent = core.TxIntent{
@@ -305,14 +315,15 @@ fun TestMemoryStoreRejectionRollbackAndAbort(t: ^testing.Test) {
 		command: "add"
 		body: "5"
 	}
-	match store.ExecuteTx(retryIntent, [pKey], (_ctx) => .Err(core.Error.Retryable("temp", "try again"))) {
+	match store.ExecuteTx(retryIntent, [pKey], _ctx => .Err(core.Error.Retryable("temp", "try again"))) {
 		.Ok(_) => t.Fail("expected retryable error")
 		.Err(e) => ExpectErrKind(t, e, .Retryable, "temp")
 	}
-	let retryOk = match store.ExecuteTx(retryIntent, [pKey], (ctx) => {
+	let retryTx = store.ExecuteTx(retryIntent, [pKey]) { ctx =>
 		try ctx.PutRaw(pKey, "gold=10")
 		.Ok("added")
-	}) {
+	}
+	let retryOk = match retryTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("retry after abort failed: " + e.ToString())
@@ -356,17 +367,20 @@ fun TestMemoryStoreConcurrentCasRace(t: ^testing.Test) {
 			var attempts = 0
 			for attempts < 50 {
 				attempts += 1
-				match store.ExecuteTx(intent, [counterKey], (ctx) => {
+				let counterTx = store.ExecuteTx(intent, [counterKey]) { ctx =>
 					let cur = match try ctx.GetRaw(counterKey) {
 						.Some(s) => I64.Parse(s) ?? 0
 						.None => 0
 					}
 					try ctx.PutRaw(counterKey, (cur + 1).ToString())
 					.Ok("ok")
-				}) {
+				}
+				match counterTx {
 					.Ok(_) => break
 					.Err(e) => {
-						if !e.IsRetryable() { break }
+						if !e.IsRetryable() {
+							break
+						}
 					}
 				}
 			}
@@ -698,7 +712,11 @@ fun TestMongoAndRedisConfigAndCodecs(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(decRoute.playerId == route.playerId && decRoute.shardId == route.shardId && decRoute.sessionId == route.sessionId && decRoute.gatewayAddr == route.gatewayAddr, "route codec round-trip mismatch")
+	t.Assert(
+		decRoute.playerId == route.playerId && decRoute.shardId == route.shardId &&
+			decRoute.sessionId == route.sessionId && decRoute.gatewayAddr == route.gatewayAddr,
+		"route codec round-trip mismatch",
+	)
 
 	let ticket = runtime.TicketRecord{
 		token: "tok:a;b|c"
@@ -715,7 +733,12 @@ fun TestMongoAndRedisConfigAndCodecs(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(decTicket.token == ticket.token && decTicket.kind == ticket.kind && decTicket.playerId == ticket.playerId && decTicket.targetId == ticket.targetId && decTicket.targetAddr == ticket.targetAddr && decTicket.meta == ticket.meta, "ticket codec round-trip mismatch")
+	t.Assert(
+		decTicket.token == ticket.token && decTicket.kind == ticket.kind &&
+			decTicket.playerId == ticket.playerId && decTicket.targetId == ticket.targetId &&
+			decTicket.targetAddr == ticket.targetAddr && decTicket.meta == ticket.meta,
+		"ticket codec round-trip mismatch",
+	)
 
 	let host = runtime.SceneHostInfo{
 		hostId: "scene-host-0"
@@ -732,7 +755,12 @@ fun TestMongoAndRedisConfigAndCodecs(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(decHost.hostId == host.hostId && decHost.advertiseAddr == host.advertiseAddr && decHost.controlAddr == host.controlAddr && decHost.activeRooms == host.activeRooms && decHost.maxRooms == host.maxRooms && decHost.draining == host.draining, "host codec round-trip mismatch")
+	t.Assert(
+		decHost.hostId == host.hostId && decHost.advertiseAddr == host.advertiseAddr &&
+			decHost.controlAddr == host.controlAddr && decHost.activeRooms == host.activeRooms &&
+			decHost.maxRooms == host.maxRooms && decHost.draining == host.draining,
+		"host codec round-trip mismatch",
+	)
 }
 
 @Test
@@ -760,10 +788,11 @@ fun TestMemoryStoreReadEntities(t: ^testing.Test) {
 		command: "seed"
 		body: ""
 	}
-	_ = match store.ExecuteTx(intent, [pKey], (ctx) => {
+	let initialTx = store.ExecuteTx(intent, [pKey]) { ctx =>
 		try ctx.PutRaw(pKey, "hp=100")
 		.Ok("ok")
-	}) {
+	}
+	_ = match initialTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -814,17 +843,21 @@ fun TestMemoryStoreCrossShardReceiptIsolation(t: ^testing.Test) {
 	let k1 = core.EntityKey.New("player", 1000000001)
 	let k2 = core.EntityKey.New("player", 2000000001)
 
-	let r1 = match store.ExecuteTx(core.TxIntent{
-		shardId: 1
-		epoch: ep1
-		actorId: 1
-		requestId: 1
-		command: "create"
-		body: "r1"
-	}, [k1], (ctx) => {
+	let realm1Tx = store.ExecuteTx(
+		core.TxIntent{
+			shardId: 1
+			epoch: ep1
+			actorId: 1
+			requestId: 1
+			command: "create"
+			body: "r1"
+		},
+		[k1],
+	) { ctx =>
 		try ctx.PutRaw(k1, "realm1")
 		.Ok("ok-r1")
-	}) {
+	}
+	let r1 = match realm1Tx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("shard 1 tx failed: " + e.ToString())
@@ -834,17 +867,21 @@ fun TestMemoryStoreCrossShardReceiptIsolation(t: ^testing.Test) {
 	t.Assert(!r1.replayed && r1.receipt.reply == "ok-r1", "shard 1 reply mismatch")
 
 	// Same (actorId=1, requestId=1) on shardId=2 must NOT collide or replay shard 1's receipt.
-	let r2 = match store.ExecuteTx(core.TxIntent{
-		shardId: 2
-		epoch: ep2
-		actorId: 1
-		requestId: 1
-		command: "create"
-		body: "r2"
-	}, [k2], (ctx) => {
+	let realm2Tx = store.ExecuteTx(
+		core.TxIntent{
+			shardId: 2
+			epoch: ep2
+			actorId: 1
+			requestId: 1
+			command: "create"
+			body: "r2"
+		},
+		[k2],
+	) { ctx =>
 		try ctx.PutRaw(k2, "realm2")
 		.Ok("ok-r2")
-	}) {
+	}
+	let r2 = match realm2Tx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("shard 2 tx failed: " + e.ToString())

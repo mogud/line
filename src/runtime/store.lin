@@ -100,7 +100,9 @@ def Store {
 	}
 
 	pub fun AckOutbox(self, ids: List[String]) -> Unit ! core.Error {
-		if ids.Len() == 0 { return .Ok(.()) }
+		if ids.Len() == 0 {
+			return .Ok(.())
+		}
 		self.ackOutbox(ids)
 	}
 

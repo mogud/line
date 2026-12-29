@@ -171,22 +171,26 @@ fun TestMultiEntityUnitOfWorkAndLimits(t: ^testing.Test) {
 	let k1 = EntityKey.New("player", 1)
 	let k2 = EntityKey.New("guild", 7)
 	let k3 = EntityKey.New("room", 99)
-	let snaps = [Snapshot{
-		key: k1
-		version: 3
-		data: "gold=100"
-		exists: true
-	}, Snapshot{
-		key: k2
-		version: 1
-		data: "runs=5"
-		exists: true
-	}, Snapshot{
-		key: k3
-		version: 0
-		data: ""
-		exists: false
-	}]
+	let snaps = [
+		Snapshot{
+			key: k1
+			version: 3
+			data: "gold=100"
+			exists: true
+		},
+		Snapshot{
+			key: k2
+			version: 1
+			data: "runs=5"
+			exists: true
+		},
+		Snapshot{
+			key: k3
+			version: 0
+			data: ""
+			exists: false
+		},
+	]
 	var ctx = TxContext.New(snaps)
 	t.Assert(ctx.GetRaw(k1) ?? .None == .Some("gold=100"), "k1 data mismatch")
 	t.Assert(ctx.GetRaw(k3) ?? .None == .None, "k3 should not exist yet")
@@ -241,12 +245,15 @@ fun TestRoomEngineBindingSequenceAndSeal(t: ^testing.Test) {
 		}
 		onLeave: (_pid) => {}
 	}
-	var eng = match RoomEngine.New(RoomConfig{
-		roomId: 10
-		tickMs: 50
-		maxDurationMs: 5000
-		players: [1, 2]
-	}, hooks) {
+	var eng = match RoomEngine.New(
+		RoomConfig{
+			roomId: 10
+			tickMs: 50
+			maxDurationMs: 5000
+			players: [1, 2]
+		},
+		hooks,
+	) {
 		.Ok(e) => e
 		.Err(e) => {
 			t.Fail("RoomEngine.New failed: " + e.ToString())

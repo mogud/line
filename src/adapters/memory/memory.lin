@@ -59,7 +59,7 @@ def MemoryStore {
 
 	pub fun ClaimEpoch(self, shardId: I64) -> I64 ! core.Error {
 		let res = box Result[I64, core.Error].Ok(0)
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*res = .Err(core.Error.Internal("store-closed", "memory store is closed"))
 				return
@@ -67,25 +67,33 @@ def MemoryStore {
 			let next = s.epochs.GetOr(shardId, 0) + 1
 			s.epochs.Set(shardId, next)
 			*res = .Ok(next)
-		})
+		}
 		*res
 	}
 
-	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
+	pub fun ExecuteTx(
+		self,
+		intent: core.TxIntent,
+		keys: List[core.EntityKey],
+		run: runtime.TxRunner,
+	) -> runtime.TxResult ! core.Error {
 		let rKey = ReceiptKey(intent.shardId, intent.actorId, intent.requestId)
 
 		// Phase 1: check fence, check receipt replay, and load entity snapshots under lock.
 		let preErr = box Option[core.Error].None
 		let replayed = box Option[runtime.TxResult].None
 		let loaded: List[core.Snapshot] = []
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*preErr = .Some(core.Error.Internal("store-closed", "memory store is closed"))
 				return
 			}
 			let curEpoch = s.epochs.GetOr(intent.shardId, 0)
 			if curEpoch != intent.epoch {
-				*preErr = .Some(core.Error.Fenced("stale-epoch", "shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString()))
+				*preErr = .Some(core.Error.Fenced(
+					"stale-epoch",
+					"shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString(),
+				))
 				return
 			}
 			if let .Some(sr) = s.receipts.Get(rKey) {
@@ -112,7 +120,7 @@ def MemoryStore {
 					})
 				}
 			}
-		})
+		}
 		if let .Some(err) = *preErr {
 			return .Err(err)
 		}
@@ -124,7 +132,9 @@ def MemoryStore {
 		let ctx = box core.TxContext.New(loaded)
 		let runRes = run(ctx)
 		if let .Err(e) = runRes {
-			if e.kind != .Rejected { return .Err(e) }
+			if e.kind != .Rejected {
+				return .Err(e)
+			}
 		}
 
 		// Phase 3: atomic fence re-check, receipt re-check, snapshot CAS, and commit under lock.
@@ -136,7 +146,7 @@ def MemoryStore {
 		let playerEvents = ctx.playerEvents
 
 		let commitRes = box Result[runtime.TxResult, core.Error].Err(core.Error.Internal("uninitialized", ""))
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*commitRes = .Err(core.Error.Internal("store-closed", "memory store is closed"))
 				return
@@ -158,8 +168,8 @@ def MemoryStore {
 				})
 				return
 			}
-
 			match runRes {
+
 				.Err(e) => {
 					// Business rejection: persist rejected receipt only; no entity mutations, outbox, or events.
 					let receipt = core.Receipt{
@@ -232,7 +242,7 @@ def MemoryStore {
 					*commitRes = .Ok(runtime.TxResult{ receipt: receipt; playerEvents: eventsCopy; replayed: false })
 				}
 			}
-		})
+		}
 
 		*commitRes
 	}
@@ -240,7 +250,7 @@ def MemoryStore {
 	pub fun FetchOutbox(self, shardId: I64, limit: I64) -> List[runtime.OutboxRecord] ! core.Error {
 		let err = box Option[core.Error].None
 		let out: List[runtime.OutboxRecord] = []
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
 				return
@@ -248,10 +258,12 @@ def MemoryStore {
 			for rec in s.outbox {
 				if rec.shardId == shardId {
 					out.Push(rec)
-					if out.Len() >= limit { break }
+					if out.Len() >= limit {
+						break
+					}
 				}
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -264,7 +276,7 @@ def MemoryStore {
 			ackSet.Add(id)
 		}
 		let err = box Option[core.Error].None
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
 				return
@@ -276,7 +288,7 @@ def MemoryStore {
 				}
 			}
 			s.outbox = remaining
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -287,7 +299,7 @@ def MemoryStore {
 	pub fun ReadEntities(self, keys: List[core.EntityKey]) -> List[core.Snapshot] ! core.Error {
 		let err = box Option[core.Error].None
 		let out: List[core.Snapshot] = []
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("store-closed", "memory store is closed"))
 				return
@@ -304,7 +316,7 @@ def MemoryStore {
 					})
 				}
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -315,16 +327,16 @@ def MemoryStore {
 	pub fun InspectEntity(self, key: core.EntityKey) -> ?core.Snapshot {
 		let out = box Option[core.Snapshot].None
 		let ks = key.KeyString()
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			*out = s.entities.Get(ks)
-		})
+		}
 		*out
 	}
 
 	pub fun Close(self) {
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			s.closed = true
-		})
+		}
 	}
 
 	/// Wraps this adapter as a `runtime.Store`.
@@ -399,7 +411,7 @@ def MemoryCoordinator {
 		let res = box Result[Bool, core.Error].Ok(false)
 		let now = time.NowNanos()
 		let exp = now + ttlMs * 1000000
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -412,7 +424,7 @@ def MemoryCoordinator {
 			}
 			s.leases.Set(shardId, LeaseEntry{ ownerId: ownerId; expiresAtNanos: exp })
 			*res = .Ok(true)
-		})
+		}
 		*res
 	}
 
@@ -420,7 +432,7 @@ def MemoryCoordinator {
 		let res = box Result[Bool, core.Error].Ok(false)
 		let now = time.NowNanos()
 		let exp = now + ttlMs * 1000000
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -436,13 +448,13 @@ def MemoryCoordinator {
 				}
 			}
 			*res = .Ok(false)
-		})
+		}
 		*res
 	}
 
 	pub fun ReleaseLease(self, shardId: I64, ownerId: String) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -452,7 +464,7 @@ def MemoryCoordinator {
 					_ = s.leases.Delete(shardId)
 				}
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -462,13 +474,13 @@ def MemoryCoordinator {
 	pub fun BindRoute(self, playerId: I64, route: runtime.PlayerRoute, ttlMs: I64) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
 		let exp = DeadlineNanos(ttlMs)
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
 			}
 			s.routes.Set(playerId, RouteEntry{ route: route; expiresAtNanos: exp })
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -478,7 +490,7 @@ def MemoryCoordinator {
 	pub fun LookupRoute(self, playerId: I64) -> ?runtime.PlayerRoute ! core.Error {
 		let res = box Result[?runtime.PlayerRoute, core.Error].Ok(.None)
 		let now = time.NowNanos()
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -491,13 +503,13 @@ def MemoryCoordinator {
 				_ = s.routes.Delete(playerId)
 			}
 			*res = .Ok(.None)
-		})
+		}
 		*res
 	}
 
 	pub fun DetachRoute(self, playerId: I64, sessionId: I64) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -507,7 +519,7 @@ def MemoryCoordinator {
 					_ = s.routes.Delete(playerId)
 				}
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -517,13 +529,13 @@ def MemoryCoordinator {
 	pub fun IssueTicket(self, ticket: runtime.TicketRecord, ttlMs: I64) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
 		let exp = DeadlineNanos(ttlMs)
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
 			}
 			s.tickets.Set(ticket.token, TicketEntry{ record: ticket; expiresAtNanos: exp })
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -533,7 +545,7 @@ def MemoryCoordinator {
 	pub fun RedeemTicket(self, token: String) -> ?runtime.TicketRecord ! core.Error {
 		let res = box Result[?runtime.TicketRecord, core.Error].Ok(.None)
 		let now = time.NowNanos()
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*res = .Err(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -546,20 +558,20 @@ def MemoryCoordinator {
 				}
 			}
 			*res = .Ok(.None)
-		})
+		}
 		*res
 	}
 
 	pub fun RegisterHost(self, host: runtime.SceneHostInfo, ttlMs: I64) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
 		let exp = DeadlineNanos(ttlMs)
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
 			}
 			s.hosts.Set(host.hostId, HostEntry{ info: host; expiresAtNanos: exp })
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -570,7 +582,7 @@ def MemoryCoordinator {
 		let err = box Option[core.Error].None
 		let out: List[runtime.SceneHostInfo] = []
 		let now = time.NowNanos()
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
@@ -588,7 +600,7 @@ def MemoryCoordinator {
 			for k in expired {
 				_ = s.hosts.Delete(k)
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -597,13 +609,13 @@ def MemoryCoordinator {
 
 	pub fun RemoveHost(self, hostId: String) -> Unit ! core.Error {
 		let err = box Option[core.Error].None
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			if s.closed {
 				*err = .Some(core.Error.Internal("coord-closed", "memory coordinator is closed"))
 				return
 			}
 			_ = s.hosts.Delete(hostId)
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -611,9 +623,9 @@ def MemoryCoordinator {
 	}
 
 	pub fun Close(self) {
-		self.mu.With((s) => {
+		self.mu.With { s =>
 			s.closed = true
-		})
+		}
 	}
 
 	/// Wraps this adapter as a `runtime.Coordinator`.

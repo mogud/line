@@ -39,12 +39,18 @@ struct HandoffTarget {
 
 fun ParseHandoffBody(body: String) -> ?HandoffTarget {
 	let p1 = SplitFirstLine(body)
-	if p1.head.Len() == 0 || p1.tail.Len() == 0 { return .None }
+	if p1.head.Len() == 0 || p1.tail.Len() == 0 {
+		return .None
+	}
 	let rest = ParseThreeLines(p1.tail)
-	if rest.a.Len() == 0 || rest.b.Len() == 0 || rest.c.Len() == 0 { return .None }
+	if rest.a.Len() == 0 || rest.b.Len() == 0 || rest.c.Len() == 0 {
+		return .None
+	}
 	match I64.Parse(rest.a) {
 		.Some(rid) => {
-			if rid <= 0 { return .None }
+			if rid <= 0 {
+				return .None
+			}
 			.Some(HandoffTarget{
 				hostAddr: p1.head
 				roomId: rid
@@ -84,7 +90,7 @@ def SceneGateway {
 			stopping: box atomic.Bool.New(false)
 		}
 		gw.health.SetReady(true)
-		gw.server.Start((conn) => { gw.serveClient(conn) })
+		gw.server.Start { conn => gw.serveClient(conn) }
 		.Ok(gw)
 	}
 
@@ -100,7 +106,7 @@ def SceneGateway {
 	/// Never holds `poolMu` across TCP `Dial`.
 	fun getOrDialLink(self, hostAddr: String) -> transport.Link ! core.Error {
 		let existing = box Option[transport.Link].None
-		self.poolMu.With((p) => {
+		self.poolMu.With { p =>
 			if let .Some(l) = p.links.Get(hostAddr) {
 				if l.IsHealthy() {
 					*existing = .Some(l)
@@ -108,7 +114,7 @@ def SceneGateway {
 					_ = p.links.Delete(hostAddr)
 				}
 			}
-		})
+		}
 		if let .Some(l) = *existing {
 			return .Ok(l)
 		}
@@ -122,7 +128,7 @@ def SceneGateway {
 		let created = transport.Link.NewClient(conn, transport.LinkOptions.Default())
 		let winner = box created
 		let duplicate = box false
-		self.poolMu.With((p) => {
+		self.poolMu.With { p =>
 			if let .Some(cur) = p.links.Get(hostAddr) {
 				if cur.IsHealthy() {
 					*winner = cur
@@ -131,7 +137,7 @@ def SceneGateway {
 				}
 			}
 			p.links.Set(hostAddr, created)
-		})
+		}
 		if *duplicate {
 			created.Close()
 		}
@@ -162,7 +168,7 @@ def SceneGateway {
 			_ = clientConn.WriteFrame(core.Frame{
 				kind: "err"
 				id: enterFrame.id
-				body: "invalid:enter:expected hostAddr\\nplayerId\\ntoken"
+				body: #"invalid:enter:expected hostAddr\nplayerId\ntoken"#
 			})
 			return
 		}
@@ -193,12 +199,12 @@ def SceneGateway {
 		})
 		defer {
 			let toClose = box Option[transport.Stream].None
-			upstreamMu.With((u) => {
+			upstreamMu.With { u =>
 				if !u.closed {
 					u.closed = true
 					*toClose = .Some(u.stream)
 				}
-			})
+			}
 			if let .Some(s) = *toClose {
 				s.Close()
 			}
@@ -219,10 +225,12 @@ def SceneGateway {
 					var waited: I64 = 0
 					for waited < 500 && !(*self.stopping).Load() {
 						let doneByClient = box false
-						upstreamMu.With((u) => {
+						upstreamMu.With { u =>
 							*doneByClient = u.closed
-						})
-						if *doneByClient { break }
+						}
+						if *doneByClient {
+							break
+						}
 						time.SleepMillis(10)
 						waited += 10
 					}
@@ -239,11 +247,11 @@ def SceneGateway {
 				if pair.head == "handoff" {
 					// Mark handoffing BEFORE dialing so concurrent client "in" frames
 					// hitting the closed oldStream are dropped instead of tearing down clientConn.
-					upstreamMu.With((u) => {
+					upstreamMu.With { u =>
 						if !u.closed {
 							u.handoffing = true
 						}
-					})
+					}
 					let target = match ParseHandoffBody(pair.tail) {
 						.Some(t) => t
 						.None => {
@@ -271,7 +279,7 @@ def SceneGateway {
 						}
 					}
 					let clientClosed = box false
-					upstreamMu.With((u) => {
+					upstreamMu.With { u =>
 						if u.closed {
 							*clientClosed = true
 							return
@@ -280,7 +288,7 @@ def SceneGateway {
 						u.stream = nextStream
 						u.gen += 1
 						u.handoffing = false
-					})
+					}
 					if *clientClosed {
 						nextStream.Close()
 						return
@@ -307,12 +315,12 @@ def SceneGateway {
 				if !streamClosedByRemote {
 					// Client disconnected: close active stream so downstream pump exits cleanly.
 					let toClose = box Option[transport.Stream].None
-					upstreamMu.With((u) => {
+					upstreamMu.With { u =>
 						if !u.closed {
 							u.closed = true
 							*toClose = .Some(u.stream)
 						}
-					})
+					}
 					if let .Some(s) = *toClose {
 						s.Close()
 					}
@@ -329,7 +337,7 @@ def SceneGateway {
 					let grabbedGen = box 0
 					let isHandoffing = box false
 					let isClosed = box false
-					upstreamMu.With((u) => {
+					upstreamMu.With { u =>
 						if u.closed {
 							*isClosed = true
 							return
@@ -340,19 +348,25 @@ def SceneGateway {
 						}
 						*curOpt = .Some(u.stream)
 						*grabbedGen = u.gen
-					})
-					if *isClosed { return }
-					if *isHandoffing { continue }
+					}
+					if *isClosed {
+						return
+					}
+					if *isHandoffing {
+						continue
+					}
 					match *curOpt {
 						.Some(s) => {
 							if let .Err(_) = s.Send("in\n" + f.id.ToString() + "\n" + f.body) {
 								let swapped = box false
-								upstreamMu.With((u) => {
+								upstreamMu.With { u =>
 									if !u.closed && (u.handoffing || u.gen != *grabbedGen) {
 										*swapped = true
 									}
-								})
-								if *swapped { continue }
+								}
+								if *swapped {
+									continue
+								}
 								// Remote SceneHost closed the stream (e.g. room sealed); let
 								// downstream pump finish draining terminal frames before closing clientConn.
 								streamClosedByRemote = true
@@ -380,12 +394,12 @@ def SceneGateway {
 		_ = <-downDone
 		clientConn.Close()
 		let finalClose = box Option[transport.Stream].None
-		upstreamMu.With((u) => {
+		upstreamMu.With { u =>
 			if !u.closed {
 				u.closed = true
 				*finalClose = .Some(u.stream)
 			}
-		})
+		}
 		if let .Some(s) = *finalClose {
 			s.Close()
 		}
@@ -394,17 +408,19 @@ def SceneGateway {
 
 	/// Flips readiness false, closes client listener & connections, and tears down all mux links.
 	pub fun Drain(self) {
-		if !(*self.stopping).CompareExchange(false, true) { return }
+		if !(*self.stopping).CompareExchange(false, true) {
+			return
+		}
 		self.health.StartDrain()
 		self.server.CloseAll()
 		let links: List[transport.Link] = []
-		self.poolMu.With((p) => {
+		self.poolMu.With { p =>
 			for l in p.links.Values() {
 				links.Push(l)
 			}
 			let empty: Map[String, transport.Link] = [:]
 			p.links = empty
-		})
+		}
 		for l in links {
 			l.Close()
 			l.Wait()

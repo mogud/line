@@ -36,8 +36,12 @@ def ConnOptions {
 }
 
 fun ClampChunkBytes(n: I64) -> I64 {
-	if n < MIN_READ_CHUNK_BYTES { return MIN_READ_CHUNK_BYTES }
-	if n > MAX_READ_CHUNK_BYTES { return MAX_READ_CHUNK_BYTES }
+	if n < MIN_READ_CHUNK_BYTES {
+		return MIN_READ_CHUNK_BYTES
+	}
+	if n > MAX_READ_CHUNK_BYTES {
+		return MAX_READ_CHUNK_BYTES
+	}
 	n
 }
 
@@ -68,10 +72,12 @@ fun ResolveSocketAddr(host: String, port: I64, allowUnspecified: Bool) -> net.So
 }
 
 fun RecvChunk(var stream: net.TcpStream, scratch: List[U8], maxBytes: I64) -> String ! io.IoError {
-	var buf = scratch
+	let buf = scratch
 	buf.Clear()
 	let n = try stream.Read(buf, maxBytes)
-	if n <= 0 { return .Ok("") }
+	if n <= 0 {
+		return .Ok("")
+	}
 	.Ok(String.FromBytes(buf.AsSlice()))
 }
 
@@ -106,7 +112,7 @@ def Conn {
 			return .Err(core.Error.Invalid("dial-addr", "invalid host or port"))
 		}
 		let addr = try ResolveSocketAddr(host, port, false)
-		let stream = match net.TcpStream.ConnectWith(addr, net.ConnectOptions{ noDelay: true; keepAlive: true }) {
+		let stream = match net.TcpStream.ConnectWith(addr, net.ConnectConfig{ noDelay: true; keepAlive: true }) {
 			.Ok(s) => s
 			.Err(e) => return .Err(core.Error.Retryable("connect", "tcp connect failed: " + e.ToString()))
 		}
@@ -115,8 +121,16 @@ def Conn {
 
 	/// Wraps an already-connected `net.TcpStream` in a buffered `Conn`.
 	pub fun FromStream(stream: net.TcpStream, opts: ConnOptions) -> Conn {
-		let rMs = if opts.readTimeoutMs > 0 { opts.readTimeoutMs } else { 0 }
-		let wMs = if opts.writeTimeoutMs > 0 { opts.writeTimeoutMs } else { 0 }
+		let rMs = if opts.readTimeoutMs > 0 {
+			opts.readTimeoutMs
+		} else {
+			0
+		}
+		let wMs = if opts.writeTimeoutMs > 0 {
+			opts.writeTimeoutMs
+		} else {
+			0
+		}
 		let chunk = ClampChunkBytes(opts.readChunkBytes)
 
 		var rStream = stream
@@ -168,9 +182,11 @@ def Conn {
 
 	/// Closes the underlying TCP socket (idempotent). Unblocks any concurrent `ReadFrame`/`WriteFrame`.
 	pub fun Close(self) {
-		if !(*self.closed).CompareExchange(false, true) { return }
+		if !(*self.closed).CompareExchange(false, true) {
+			return
+		}
 		(*self.healthy).Store(false)
-		self.closeMu.With((slot) => {
+		self.closeMu.With { slot =>
 			match *slot {
 				.Some(s) => {
 					var raw = s
@@ -179,7 +195,7 @@ def Conn {
 				}
 				.None => {}
 			}
-		})
+		}
 	}
 
 	/// Encodes and writes a single `core.Frame` to the connection.
@@ -193,9 +209,11 @@ def Conn {
 		if (*self.closed).Load() {
 			return .Err(core.Error.Retryable("conn-closed", "connection is closed"))
 		}
-		if wire.Len() == 0 { return .Ok(.()) }
+		if wire.Len() == 0 {
+			return .Ok(.())
+		}
 		let result: ^?core.Error = box Option[core.Error].None
-		self.writeMu.With((st) => {
+		self.writeMu.With { st =>
 			if (*self.closed).Load() {
 				*result = .Some(core.Error.Retryable("conn-closed", "connection is closed"))
 				return
@@ -208,7 +226,11 @@ def Conn {
 			var pos = 0
 			let total = wire.Len()
 			for pos < total {
-				let chunk = if pos == 0 { wire } else { wire.Slice(pos, total) }
+				let chunk = if pos == 0 {
+					wire
+				} else {
+					wire.Slice(pos, total)
+				}
 				match st.stream.Write(chunk.Bytes()) {
 					.Ok(n) => {
 						if n <= 0 {
@@ -225,7 +247,7 @@ def Conn {
 					}
 				}
 			}
-		})
+		}
 		match *result {
 			.Some(e) => .Err(e)
 			.None => .Ok(.())
@@ -240,7 +262,7 @@ def Conn {
 		let outFrame: ^?core.Frame = box Option[core.Frame].None
 		let outErr: ^?core.Error = box Option[core.Error].None
 
-		self.readMu.With((st) => {
+		self.readMu.With { st =>
 			if (*self.closed).Load() {
 				*outErr = .Some(core.Error.Retryable("conn-closed", "connection is closed"))
 				return
@@ -250,9 +272,9 @@ def Conn {
 				st.stream.SetReadTimeout(time.Duration.FromMillis(timeoutMs))
 				st.appliedTimeoutMs = timeoutMs
 			}
-
-			// Step 1: Ensure at least 4 bytes for the big-endian payload length header.
 			for st.buf.Len() - st.offset < 4 {
+
+				// Step 1: Ensure at least 4 bytes for the big-endian payload length header.
 				let chunk = match RecvChunk(var st.stream, st.scratch, st.chunkBytes) {
 					.Ok(c) => c
 					.Err(e) => {
@@ -275,19 +297,18 @@ def Conn {
 					st.offset = 0
 				}
 			}
-
 			let payloadLen = core.ReadU32BE(st.buf, st.offset)
 			if payloadLen < 10 || payloadLen > core.MAX_FRAME_BYTES {
+
 				(*self.healthy).Store(false)
 				*outErr = .Some(core.Error.Invalid("frame-size", "invalid frame payload length: " + payloadLen.ToString()))
 				return
 			}
-
 			let need = 4 + payloadLen
 			let avail = st.buf.Len() - st.offset
-
-			// Fast path: full frame is already present in the persistent buffer (e.g. coalesced packets).
 			if avail >= need {
+
+				// Fast path: full frame is already present in the persistent buffer (e.g. coalesced packets).
 				let payload = st.buf.Slice(st.offset + 4, st.offset + need)
 				st.offset += need
 				if st.offset >= st.buf.Len() {
@@ -305,17 +326,17 @@ def Conn {
 				}
 				return
 			}
-
-			// Slow path: frame spans multiple TCP reads; accumulate linearly into StringBuilder
-			// while preserving any trailing bytes from the final chunk for the next frame.
 			let sb = StringBuilder.New()
 			let initialPayload = st.buf.Slice(st.offset + 4, st.buf.Len())
 			sb.Append(initialPayload)
 			var have = initialPayload.Len()
 			st.buf = ""
 			st.offset = 0
-
 			for have < payloadLen {
+
+				// Slow path: frame spans multiple TCP reads; accumulate linearly into StringBuilder
+				// while preserving any trailing bytes from the final chunk for the next frame.
+
 				let remNeed = payloadLen - have
 				let readSize = if remNeed > st.chunkBytes {
 					if remNeed > MAX_READ_CHUNK_BYTES {
@@ -351,8 +372,8 @@ def Conn {
 					have = payloadLen
 				}
 			}
-
 			match core.DecodePayload(sb.Build()) {
+
 				.Ok(f) => {
 					*outFrame = .Some(f)
 				}
@@ -361,7 +382,7 @@ def Conn {
 					*outErr = .Some(e)
 				}
 			}
-		})
+		}
 
 		match *outErr {
 			.Some(e) => .Err(e)
@@ -417,7 +438,11 @@ def Server {
 		if opts.port < 0 || opts.port > 65535 {
 			return .Err(core.Error.Invalid("server-port", "port must be 0..65535"))
 		}
-		let maxConns = if opts.maxConns < 1 { DEFAULT_MAX_CONNS } else { opts.maxConns }
+		let maxConns = if opts.maxConns < 1 {
+			DEFAULT_MAX_CONNS
+		} else {
+			opts.maxConns
+		}
 		let bindAddr = match ResolveSocketAddr(opts.host, opts.port, true) {
 			.Ok(addr) => addr
 			.Err(e) => return .Err(core.Error.Invalid("server-host", e.message))
@@ -463,13 +488,17 @@ def Server {
 
 	/// Starts the accept loop in a background coroutine.
 	pub fun Start(self, handler: (Conn) -> Unit) {
-		if !(*self.started).CompareExchange(false, true) { return }
+		if !(*self.started).CompareExchange(false, true) {
+			return
+		}
 		_ = spawn { self.RunAcceptLoop(handler) }
 	}
 
 	/// Runs the accept loop synchronously until `Shutdown()` is called.
 	pub fun Serve(self, handler: (Conn) -> Unit) {
-		if !(*self.started).CompareExchange(false, true) { return }
+		if !(*self.started).CompareExchange(false, true) {
+			return
+		}
 		self.RunAcceptLoop(handler)
 	}
 
@@ -505,14 +534,14 @@ def Server {
 					}
 					let conn = Conn.FromStream(stream, connOpts)
 					let cid = (*self.nextConnId).FetchAdd(1) + 1
-					self.activeMu.With((m) => { (*m).Set(cid, conn) })
+					self.activeMu.With { m => (*m).Set(cid, conn) }
 					self.wg.Add(1)
 					_ = spawn {
 						defer {
 							conn.Close()
-							self.activeMu.With((m) => {
+							self.activeMu.With { m =>
 								_ = (*m).Delete(cid)
-							})
+							}
 							_ = self.slots.TryRecv()
 							self.wg.Done()
 						}
@@ -520,7 +549,9 @@ def Server {
 					}
 				}
 				.Err(_) => {
-					if (*self.stopping).Load() { break }
+					if (*self.stopping).Load() {
+						break
+					}
 					// Transient accept error (e.g. EMFILE): bounded exponential backoff.
 					if backoffMs == 0 {
 						backoffMs = 5
@@ -537,8 +568,10 @@ def Server {
 	}
 
 	fun CloseListener(self) {
-		if !(*self.listenerClosed).CompareExchange(false, true) { return }
-		self.closeMu.With((slot) => {
+		if !(*self.listenerClosed).CompareExchange(false, true) {
+			return
+		}
+		self.closeMu.With { slot =>
 			match *slot {
 				.Some(l) => {
 					var raw = l
@@ -547,7 +580,7 @@ def Server {
 				}
 				.None => {}
 			}
-		})
+		}
 	}
 
 	/// Stops accepting new connections and waits for all in-flight handlers to finish cleanly.
@@ -568,11 +601,11 @@ def Server {
 			_ = <-self.acceptDone
 		}
 		let conns: List[Conn] = []
-		self.activeMu.With((m) => {
+		self.activeMu.With { m =>
 			for c in (*m).Values() {
 				conns.Push(c)
 			}
-		})
+		}
 		for c in conns {
 			c.Close()
 		}

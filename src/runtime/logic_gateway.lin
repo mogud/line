@@ -106,11 +106,21 @@ def LogicGateway {
 
 	/// Starts a LogicGateway co-located in-process with `scheduler` and a direct
 	/// `LogicWorker` for read-only `"query"` frames (bypassing `Scheduler` completely).
-	pub fun StartLocalWithWorker(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler, worker: LogicWorker) -> LogicGateway ! core.Error {
+	pub fun StartLocalWithWorker(
+		cfg: GatewayConfig,
+		coord: Coordinator,
+		scheduler: Scheduler,
+		worker: LogicWorker,
+	) -> LogicGateway ! core.Error {
 		LogicGateway.startLocalInner(cfg, coord, scheduler, Option[LogicWorker].Some(worker))
 	}
 
-	fun startLocalInner(cfg: GatewayConfig, coord: Coordinator, scheduler: Scheduler, worker: ?LogicWorker) -> LogicGateway ! core.Error {
+	fun startLocalInner(
+		cfg: GatewayConfig,
+		coord: Coordinator,
+		scheduler: Scheduler,
+		worker: ?LogicWorker,
+	) -> LogicGateway ! core.Error {
 		try cfg.Validate()
 		let srv = try transport.Server.Listen(transport.ServerOptions{
 			host: cfg.net.bindHost
@@ -130,8 +140,8 @@ def LogicGateway {
 			stopping: box atomic.Bool.New(false)
 		}
 		gw.health.SetReady(true)
-		scheduler.RegisterDrainHook(() => { gw.Drain() })
-		gw.server.Start((conn) => { gw.serveLocalConn(conn, coord, scheduler, worker) })
+		scheduler.RegisterDrainHook { => gw.Drain() }
+		gw.server.Start { conn => gw.serveLocalConn(conn, coord, scheduler, worker) }
 		.Ok(gw)
 	}
 
@@ -161,7 +171,7 @@ def LogicGateway {
 			stopping: box atomic.Bool.New(false)
 		}
 		gw.health.SetReady(true)
-		gw.server.Start((conn) => { gw.serveRemoteConn(conn) })
+		gw.server.Start { conn => gw.serveRemoteConn(conn) }
 		.Ok(gw)
 	}
 
@@ -187,7 +197,9 @@ def LogicGateway {
 			for true {
 				match <-pushCh {
 					.Some(pf) => {
-						if conn.IsClosed() { return }
+						if conn.IsClosed() {
+							return
+						}
 						if let .Err(_) = conn.WriteFrame(pf) {
 							conn.Close()
 							return
@@ -222,7 +234,11 @@ def LogicGateway {
 			}
 			if frame.kind == "login" {
 				let pid = frame.id
-				let loginRes = if frame.body.Len() > 0 { scheduler.sessions.LoginWithTicket(coord, pid, frame.body, advAddr, () => { conn.Close() }) } else { scheduler.sessions.InstallSession(coord, pid, advAddr, () => { conn.Close() }) }
+				let loginRes = if frame.body.Len() > 0 {
+					scheduler.sessions.LoginWithTicket(coord, pid, frame.body, advAddr) { => conn.Close() }
+				} else {
+					scheduler.sessions.InstallSession(coord, pid, advAddr) { => conn.Close() }
+				}
 				match loginRes {
 					.Ok(handle) => {
 						if authedPlayerId > 0 && authedSessionId > 0 {
@@ -230,12 +246,12 @@ def LogicGateway {
 						}
 						authedPlayerId = handle.playerId
 						authedSessionId = handle.sessionId
-						_ = scheduler.sessions.RegisterPush(handle.playerId, handle.sessionId, (pushFrame) => {
+						_ = scheduler.sessions.RegisterPush(handle.playerId, handle.sessionId) { pushFrame =>
 							match pushCh.TrySend(pushFrame) {
 								.Ok => true
 								_ => false
 							}
-						})
+						}
 						if let .Err(_) = conn.WriteFrame(core.Frame{ kind: "ok"; id: handle.sessionId; body: "logged-in" }) {
 							return
 						}
@@ -340,11 +356,15 @@ def LogicGateway {
 				let pair = SplitFirstLine(frame.body)
 				match scheduler.SubmitCommand(authedPlayerId, frame.id, pair.head, pair.tail) {
 					.Ok(receipt) => {
-						let replyFrame = if receipt.ok { core.Frame{ kind: "ok"; id: frame.id; body: receipt.reply } } else { core.Frame{
-							kind: "err"
-							id: frame.id
-							body: "rejected:" + receipt.errorCode + ":" + receipt.reply
-						} }
+						let replyFrame = if receipt.ok {
+							core.Frame{ kind: "ok"; id: frame.id; body: receipt.reply }
+						} else {
+							core.Frame{
+								kind: "err"
+								id: frame.id
+								body: "rejected:" + receipt.errorCode + ":" + receipt.reply
+							}
+						}
 						if let .Err(_) = conn.WriteFrame(replyFrame) {
 							return
 						}
@@ -429,7 +449,9 @@ def LogicGateway {
 
 	/// Flips readiness false immediately and closes the listener and active connections.
 	pub fun Drain(self) {
-		if !(*self.stopping).CompareExchange(false, true) { return }
+		if !(*self.stopping).CompareExchange(false, true) {
+			return
+		}
 		self.health.StartDrain()
 		self.server.CloseAll()
 	}

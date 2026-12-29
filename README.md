@@ -1,8 +1,8 @@
 # Line
 
-Dual-channel game server framework in **Lin 0.19.1**: serialized out-of-game logic with multi-entity transactions (`core` + `runtime/logic`) cleanly separated from low-latency stateful in-game scene rooms (`transport/mux` + `runtime/scene`).
+Dual-channel game server framework in **Lin 0.22.0-beta.3**: serialized out-of-game logic with multi-entity transactions (`core` + `runtime/logic`) cleanly separated from low-latency stateful in-game scene rooms (`transport/mux` + `runtime/scene`).
 
-基于 **Lin 0.19.1** 的双通道游戏服务端框架：将**局外无状态逻辑（玩家命令与事件串行 + 框架化多实体事务）**与**局内有状态实时场景（低延迟内存房间）**彻底解耦，框架本体零业务依赖。
+基于 **Lin 0.22.0-beta.3** 的双通道游戏服务端框架：将**局外无状态逻辑（玩家命令与事件串行 + 框架化多实体事务）**与**局内有状态实时场景（低延迟内存房间）**彻底解耦，框架本体零业务依赖。
 
 ---
 

@@ -63,27 +63,29 @@ def SessionTable {
 
 	/// Sets the active shard fencing epoch used to namespace generated `sessionId`s.
 	pub fun SetEpoch(self, epoch: I64) {
-		if epoch <= 0 { return }
-		self.mu.With((st) => {
+		if epoch <= 0 {
+			return
+		}
+		self.mu.With { st =>
 			st.epoch = epoch
-		})
+		}
 	}
 
 	pub fun ActiveCount(self) -> I64 {
 		let count = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			*count = st.sessions.Len()
-		})
+		}
 		*count
 	}
 
 	pub fun IsOnline(self, playerId: I64) -> Bool {
 		let online = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(_) = st.sessions.Get(playerId) {
 				*online = true
 			}
-		})
+		}
 		*online
 	}
 
@@ -95,7 +97,7 @@ def SessionTable {
 			return .Err(core.Error.Invalid("player-id", "playerId must be > 0"))
 		}
 		let err = box Option[core.Error].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining {
 				*err = .Some(core.Error.Busy("draining", "scheduler is draining"))
 				return
@@ -104,7 +106,7 @@ def SessionTable {
 			if !alreadyOnline && st.sessions.Len() >= self.maxSessions {
 				*err = .Some(core.Error.Busy("session-capacity", "max sessions reached"))
 			}
-		})
+		}
 		match *err {
 			.Some(e) => .Err(e)
 			.None => .Ok(.())
@@ -118,7 +120,14 @@ def SessionTable {
 	/// 2. Redeem single-use ticket via `coord.RedeemTicket`.
 	/// 3. Bind new route in `coord.BindRoute` (old session untouched if this fails).
 	/// 4. Atomically install new session; if replaced, invoke old `onKick()` outside lock.
-	pub fun LoginWithTicket(self, coord: Coordinator, playerId: I64, token: String, gatewayAddr: String, onKick: KickCallback) -> SessionHandle ! core.Error {
+	pub fun LoginWithTicket(
+		self,
+		coord: Coordinator,
+		playerId: I64,
+		token: String,
+		gatewayAddr: String,
+		onKick: KickCallback,
+	) -> SessionHandle ! core.Error {
 		try self.CheckAdmission(playerId)
 		let ticketOpt = try coord.RedeemTicket(token)
 		let ticket = match ticketOpt {
@@ -135,13 +144,19 @@ def SessionTable {
 	}
 
 	/// Installs or replaces a player session directly (for trusted/in-process login).
-	pub fun InstallSession(self, coord: Coordinator, playerId: I64, gatewayAddr: String, onKick: KickCallback) -> SessionHandle ! core.Error {
+	pub fun InstallSession(
+		self,
+		coord: Coordinator,
+		playerId: I64,
+		gatewayAddr: String,
+		onKick: KickCallback,
+	) -> SessionHandle ! core.Error {
 		try self.CheckAdmission(playerId)
 		let newSessionId = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			st.nextSeq += 1
-			*newSessionId = st.epoch << 32 | st.nextSeq
-		})
+			*newSessionId = (st.epoch << 32) | st.nextSeq
+		}
 
 		let sid = *newSessionId
 		let route = PlayerRoute{
@@ -155,7 +170,7 @@ def SessionTable {
 
 		let installErr = box Option[core.Error].None
 		let kickedCallback = box Option[KickCallback].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining {
 				*installErr = .Some(core.Error.Busy("draining", "scheduler is draining"))
 				return
@@ -182,7 +197,7 @@ def SessionTable {
 				onKick: onKick
 				pushFn: .None
 			})
-		})
+		}
 
 		if let .Some(e) = *installErr {
 			// Roll back our newly bound route without disturbing any existing session.
@@ -207,7 +222,7 @@ def SessionTable {
 	/// currently installed session. Returns `true` if registered.
 	pub fun RegisterPush(self, playerId: I64, sessionId: I64, pushFn: PushCallback) -> Bool {
 		let ok = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(cur) = st.sessions.Get(playerId) {
 				if cur.sessionId == sessionId {
 					var updated = cur
@@ -216,7 +231,7 @@ def SessionTable {
 					*ok = true
 				}
 			}
-		})
+		}
 		*ok
 	}
 
@@ -225,7 +240,7 @@ def SessionTable {
 	/// Returns `true` ONLY when `sessionId` matched the active session and its push callback was removed.
 	pub fun UnregisterPush(self, playerId: I64, sessionId: I64) -> Bool {
 		let removed = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(cur) = st.sessions.Get(playerId) {
 				if cur.sessionId == sessionId {
 					if let .Some(_) = cur.pushFn {
@@ -236,7 +251,7 @@ def SessionTable {
 					}
 				}
 			}
-		})
+		}
 		*removed
 	}
 
@@ -244,11 +259,11 @@ def SessionTable {
 	/// Returns `true` if delivered, `false` if offline or push write failed.
 	pub fun PushToPlayer(self, playerId: I64, frame: core.Frame) -> Bool {
 		let cbOpt = box Option[PushCallback].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(cur) = st.sessions.Get(playerId) {
 				*cbOpt = cur.pushFn
 			}
-		})
+		}
 		match *cbOpt {
 			.Some(fn) => fn(frame)
 			.None => false
@@ -259,7 +274,7 @@ def SessionTable {
 	/// the session mutex. Returns the number of players successfully delivered to.
 	pub fun PushToPlayers(self, playerIds: List[I64], frame: core.Frame) -> I64 {
 		let cbs: List[PushCallback] = []
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			for pid in playerIds {
 				if let .Some(cur) = st.sessions.Get(pid) {
 					if let .Some(fn) = cur.pushFn {
@@ -267,7 +282,7 @@ def SessionTable {
 					}
 				}
 			}
-		})
+		}
 		var delivered: I64 = 0
 		for fn in cbs {
 			if fn(frame) {
@@ -280,25 +295,25 @@ def SessionTable {
 	/// Returns the list of currently online player IDs on this shard.
 	pub fun OnlinePlayerIds(self) -> List[I64] {
 		let ids: List[I64] = []
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			for pid in st.sessions.Keys() {
 				ids.Push(pid)
 			}
-		})
+		}
 		ids
 	}
 
 	/// Detaches a session only if `sessionId` matches the currently installed session.
 	pub fun Logout(self, coord: Coordinator, playerId: I64, sessionId: I64) {
 		let removed = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(cur) = st.sessions.Get(playerId) {
 				if cur.sessionId == sessionId {
 					_ = st.sessions.Delete(playerId)
 					*removed = true
 				}
 			}
-		})
+		}
 		if *removed {
 			_ = coord.DetachRoute(playerId, sessionId)
 		}
@@ -309,7 +324,7 @@ def SessionTable {
 		let kicked: List[KickCallback] = []
 		let detachIds: List[I64] = []
 		let detachSids: List[I64] = []
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			st.draining = true
 			for pid in st.sessions.Keys() {
 				if let .Some(s) = st.sessions.Get(pid) {
@@ -320,7 +335,7 @@ def SessionTable {
 			}
 			let empty: Map[I64, ActiveSession] = [:]
 			st.sessions = empty
-		})
+		}
 		for cb in kicked {
 			cb()
 		}

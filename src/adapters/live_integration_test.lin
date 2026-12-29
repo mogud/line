@@ -25,7 +25,9 @@ import std.time
 fun LiveEnvPort(key: String) -> ?I64 {
 	match os.LookupEnv(key) {
 		.Some(v) => {
-			if v.Len() == 0 { return .None }
+			if v.Len() == 0 {
+				return .None
+			}
 			I64.Parse(v)
 		}
 		.None => .None
@@ -41,7 +43,9 @@ fun LiveEnvHost(key: String) -> String {
 
 fun HasString(list: List[String], target: String) -> Bool {
 	for item in list {
-		if item == target { return true }
+		if item == target {
+			return true
+		}
 	}
 	false
 }
@@ -155,7 +159,7 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		command: "ping"
 		body: ""
 	}
-	match store.ExecuteTx(staleIntent, [pKey], (_ctx) => .Ok("pong")) {
+	match store.ExecuteTx(staleIntent, [pKey], _ctx => .Ok("pong")) {
 		.Ok(_) => t.Fail("expected stale epoch to be fenced")
 		.Err(e) => ExpectErrKind(t, e, .Fenced, "stale-epoch")
 	}
@@ -170,7 +174,7 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		body: "tier=gold"
 	}
 	let execCount = box 0
-	let res1 = match store.ExecuteTx(intent, [pKey, gKey, mKey], (ctx) => {
+	let firstTx = store.ExecuteTx(intent, [pKey, gKey, mKey]) { ctx =>
 		*execCount += 1
 		try ctx.PutRaw(pKey, "gold=90")
 		try ctx.PutRaw(gKey, "treasury=10")
@@ -178,7 +182,8 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		try ctx.EmitPlayerEvent(11, "gift_notify", "from=10")
 		try ctx.EmitOutbox("billing", "player=10;amount=10")
 		.Ok("bought")
-	}) {
+	}
+	let res1 = match firstTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("3-entity ExecuteTx failed: " + e.ToString())
@@ -190,10 +195,11 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 	t.Assert(*execCount == 1, "execCount should be 1")
 
 	// 4. Idempotent receipt replay (replayed=true, playerEvents preserved, run NOT called).
-	let res2 = match store.ExecuteTx(intent, [pKey, gKey, mKey], (_ctx) => {
+	let secondTx = store.ExecuteTx(intent, [pKey, gKey, mKey]) { _ctx =>
 		*execCount += 1
 		.Ok("must-not-run")
-	}) {
+	}
+	let res2 = match secondTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("replay failed: " + e.ToString())
@@ -201,13 +207,16 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		}
 	}
 	t.Assert(res2.replayed && res2.receipt.ok && res2.receipt.reply == "bought", "replay mismatch")
-	t.Assert(res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10", "replayed playerEvents mismatch")
+	t.Assert(
+		res2.playerEvents.Len() == 1 && res2.playerEvents[0].payload == "from=10",
+		"replayed playerEvents mismatch",
+	)
 	t.Assert(*execCount == 1, "replay must not invoke run")
 
 	// 5. id-reused detection.
 	var badIntent = intent
 	badIntent.body = "tier=platinum"
-	match store.ExecuteTx(badIntent, [pKey], (_ctx) => .Ok("nope")) {
+	match store.ExecuteTx(badIntent, [pKey], _ctx => .Ok("nope")) {
 		.Ok(_) => t.Fail("expected id-reused error")
 		.Err(e) => ExpectErrKind(t, e, .Invalid, "id-reused")
 	}
@@ -221,20 +230,24 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		command: "spend"
 		body: "999"
 	}
-	let rejRes = match store.ExecuteTx(rejIntent, [pKey, gKey], (ctx) => {
+	let rejectedTx = store.ExecuteTx(rejIntent, [pKey, gKey]) { ctx =>
 		try ctx.PutRaw(pKey, "gold=-909")
 		try ctx.PutRaw(gKey, "treasury=999")
 		try ctx.EmitPlayerEvent(10, "nope", "x")
 		try ctx.EmitOutbox("billing", "must-not-commit")
 		.Err(core.Error.Rejected("insufficient-gold", "not enough gold"))
-	}) {
+	}
+	let rejRes = match rejectedTx {
 		.Ok(r) => r
 		.Err(e) => {
 			t.Fail("rejected tx failed: " + e.ToString())
 			return
 		}
 	}
-	t.Assert(!rejRes.replayed && !rejRes.receipt.ok && rejRes.receipt.errorCode == "insufficient-gold", "rejected receipt mismatch")
+	t.Assert(
+		!rejRes.replayed && !rejRes.receipt.ok && rejRes.receipt.errorCode == "insufficient-gold",
+		"rejected receipt mismatch",
+	)
 
 	// 7. ReadEntities verifies rolled-back state + existing/missing ordering.
 	let missingKey = core.EntityKey.New("player", 99999)
@@ -246,8 +259,14 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 		}
 	}
 	t.Assert(snaps.Len() == 3, "expected 3 snapshots")
-	t.Assert(snaps[0].exists && snaps[0].version == 1 && snaps[0].data == "gold=90", "player snapshot mismatch after rollback")
-	t.Assert(snaps[1].exists && snaps[1].version == 1 && snaps[1].data == "treasury=10", "guild snapshot mismatch after rollback")
+	t.Assert(
+		snaps[0].exists && snaps[0].version == 1 && snaps[0].data == "gold=90",
+		"player snapshot mismatch after rollback",
+	)
+	t.Assert(
+		snaps[1].exists && snaps[1].version == 1 && snaps[1].data == "treasury=10",
+		"guild snapshot mismatch after rollback",
+	)
 	t.Assert(!snaps[2].exists && snaps[2].version == 0 && snaps[2].data == "", "missing entity snapshot mismatch")
 
 	// 8. FetchOutbox / AckOutbox.
@@ -258,7 +277,10 @@ fun TestLiveMongoStoreFullContract(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(outbox.Len() == 1 && outbox[0].topic == "billing" && outbox[0].payload == "player=10;amount=10", "outbox content mismatch")
+	t.Assert(
+		outbox.Len() == 1 && outbox[0].topic == "billing" && outbox[0].payload == "player=10;amount=10",
+		"outbox content mismatch",
+	)
 	if let .Err(e) = store.AckOutbox([outbox[0].id]) {
 		t.Fail("AckOutbox failed: " + e.ToString())
 		return
@@ -412,7 +434,10 @@ fun TestLiveRedisCoordinatorFullContract(t: ^testing.Test) {
 		return
 	}
 	match coord.RedeemTicket("live-tok-1") {
-		.Ok(.Some(rec)) => t.Assert(rec.playerId == 77 && rec.targetId == 888 && rec.meta == "slot=2", "redeem mismatch")
+		.Ok(.Some(rec)) => t.Assert(
+			rec.playerId == 77 && rec.targetId == 888 && rec.meta == "slot=2",
+			"redeem mismatch",
+		)
 		.Ok(.None) => t.Fail("expected ticket")
 		.Err(e) => t.Fail(e.ToString())
 	}
@@ -551,14 +576,17 @@ fun TestLiveEndToEndSchedulerWorkerGateway(t: ^testing.Test) {
 	}
 
 	// Issue single-use login ticket in real Redis.
-	if let .Err(e) = coord.IssueTicket(runtime.TicketRecord{
-		token: "live-login-tok"
-		kind: "logic"
-		playerId: 42
-		targetId: 1
-		targetAddr: ""
-		meta: ""
-	}, 5000) {
+	if let .Err(e) = coord.IssueTicket(
+		runtime.TicketRecord{
+			token: "live-login-tok"
+			kind: "logic"
+			playerId: 42
+			targetId: 1
+			targetAddr: ""
+			meta: ""
+		},
+		5000,
+	) {
 		t.Fail("IssueTicket failed: " + e.ToString())
 		return
 	}
@@ -600,7 +628,10 @@ fun TestLiveEndToEndSchedulerWorkerGateway(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(cmdReply.kind == "ok" && cmdReply.id == 101 && cmdReply.body == "saved:hello-mongo-redis", "cmd reply mismatch: " + cmdReply.body)
+	t.Assert(
+		cmdReply.kind == "ok" && cmdReply.id == 101 && cmdReply.body == "saved:hello-mongo-redis",
+		"cmd reply mismatch: " + cmdReply.body,
+	)
 
 	// 3. Read-only query bypassing Scheduler directly via LogicWorker -> real MongoDB ReadEntities.
 	if let .Err(e) = conn.WriteFrame(core.Frame{ kind: "query"; id: 102; body: "get_bio\n" }) {
@@ -614,5 +645,8 @@ fun TestLiveEndToEndSchedulerWorkerGateway(t: ^testing.Test) {
 			return
 		}
 	}
-	t.Assert(queryReply.kind == "ok" && queryReply.id == 102 && queryReply.body == "bio:hello-mongo-redis", "query reply mismatch: " + queryReply.body)
+	t.Assert(
+		queryReply.kind == "ok" && queryReply.id == 102 && queryReply.body == "bio:hello-mongo-redis",
+		"query reply mismatch: " + queryReply.body,
+	)
 }

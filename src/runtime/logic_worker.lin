@@ -27,7 +27,7 @@ def LogicWorker {
 			.Some(s) => s
 			.None => return .Err(core.Error.Invalid("unknown-command", "unregistered command: " + intent.command))
 		}
-		self.store.ExecuteTx(intent, keys, (ctx) => { spec.handle(ctx, intent.actorId, intent.body) })
+		self.store.ExecuteTx(intent, keys) { ctx => spec.handle(ctx, intent.actorId, intent.body) }
 	}
 
 	/// Executes an internal serial player event atomically via `Store.ExecuteTx`.
@@ -36,10 +36,10 @@ def LogicWorker {
 			.Some(s) => s
 			.None => return .Err(core.Error.Invalid("unknown-event", "unregistered event: " + intent.command))
 		}
-		self.store.ExecuteTx(intent, keys, (ctx) => {
+		self.store.ExecuteTx(intent, keys) { ctx =>
 			try spec.handle(ctx, intent.actorId, intent.body)
 			.Ok("ok")
-		})
+		}
 	}
 
 	/// Executes a read-only query directly via `Store.ReadEntities`, bypassing
@@ -54,7 +54,11 @@ def LogicWorker {
 			.None => return .Err(core.Error.Invalid("unknown-query", "unregistered query: " + queryName))
 		}
 		let keys = try self.registry.ResolveQueryKeys(queryName, actorId, payload)
-		let snaps: List[core.Snapshot] = if keys.Len() == 0 { [] } else { try self.store.ReadEntities(keys) }
+		let snaps: List[core.Snapshot] = if keys.Len() == 0 {
+			[]
+		} else {
+			try self.store.ReadEntities(keys)
+		}
 		let ctx = box core.TxContext.New(snaps)
 		spec.handle(ctx, actorId, payload)
 	}

@@ -19,31 +19,51 @@ pub const QRY_GET_PROFILE: String = "get_profile"
 // --- Request Payload Encoders (for clients / tests) ---
 
 pub fun EncodeInitPlayerReq(gold: I64, guildId: I64) -> String {
-	JObj([JsonField{ key: "gold"; val: json.JsonValue.Int(gold) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }]).Stringify()
+	JObj([
+		JsonField{ key: "gold"; val: json.Value.Int(gold) },
+		JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+	]).Stringify()
 }
 
 pub fun EncodeInitGuildReq(guildId: I64, name: String) -> String {
-	JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "name"; val: json.JsonValue.Str(name) }]).Stringify()
+	JObj([
+		JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+		JsonField{ key: "name"; val: json.Value.Str(name) },
+	]).Stringify()
 }
 
 pub fun EncodeBuyTicketReq(guildId: I64, count: I64) -> String {
-	JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "count"; val: json.JsonValue.Int(count) }]).Stringify()
+	JObj([
+		JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+		JsonField{ key: "count"; val: json.Value.Int(count) },
+	]).Stringify()
 }
 
 pub fun EncodeGiftTicketReq(targetPlayerId: I64, count: I64) -> String {
-	JObj([JsonField{ key: "targetPlayerId"; val: json.JsonValue.Int(targetPlayerId) }, JsonField{ key: "count"; val: json.JsonValue.Int(count) }]).Stringify()
+	JObj([
+		JsonField{ key: "targetPlayerId"; val: json.Value.Int(targetPlayerId) },
+		JsonField{ key: "count"; val: json.Value.Int(count) },
+	]).Stringify()
 }
 
 pub fun EncodeStartMatchReq(matchId: I64, guildId: I64, players: List[I64], rewardGold: I64) -> String {
-	JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(matchId) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "players"; val: IntListToJson(players) }, JsonField{ key: "rewardGold"; val: json.JsonValue.Int(rewardGold) }]).Stringify()
+	JObj([
+		JsonField{ key: "matchId"; val: json.Value.Int(matchId) },
+		JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+		JsonField{ key: "players"; val: IntListToJson(players) },
+		JsonField{ key: "rewardGold"; val: json.Value.Int(rewardGold) },
+	]).Stringify()
 }
 
 pub fun EncodeGrantRewardEvent(matchId: I64, gold: I64) -> String {
-	JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(matchId) }, JsonField{ key: "gold"; val: json.JsonValue.Int(gold) }]).Stringify()
+	JObj([
+		JsonField{ key: "matchId"; val: json.Value.Int(matchId) },
+		JsonField{ key: "gold"; val: json.Value.Int(gold) },
+	]).Stringify()
 }
 
 pub fun EncodeGetProfileReq(guildId: I64) -> String {
-	JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }]).Stringify()
+	JObj([JsonField{ key: "guildId"; val: json.Value.Int(guildId) }]).Stringify()
 }
 
 /// Registers all Arena commands and serial player events onto a `core.LogicRegistry`.
@@ -76,7 +96,10 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 				guildId: guildId
 			}
 			try ctx.Save(playerCodec, actorId, p)
-			.Ok(JObj([JsonField{ key: "playerId"; val: json.JsonValue.Int(actorId) }, JsonField{ key: "gold"; val: json.JsonValue.Int(p.gold) }]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "playerId"; val: json.Value.Int(actorId) },
+				JsonField{ key: "gold"; val: json.Value.Int(p.gold) },
+			]).Stringify())
 		}
 	})
 
@@ -106,7 +129,10 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 				bossKills: 0
 			}
 			try ctx.Save(guildCodec, guildId, g)
-			.Ok(JObj([JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "name"; val: json.JsonValue.Str(name) }]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+				JsonField{ key: "name"; val: json.Value.Str(name) },
+			]).Stringify())
 		}
 	})
 
@@ -142,8 +168,16 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 			guild.treasury += count * TICKET_GUILD_TAX
 			try ctx.Save(playerCodec, actorId, player)
 			try ctx.Save(guildCodec, guildId, guild)
-			try ctx.EmitOutbox("arena.ticket_bought", JObj([JsonField{ key: "playerId"; val: json.JsonValue.Int(actorId) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }, JsonField{ key: "count"; val: json.JsonValue.Int(count) }]).Stringify())
-			.Ok(JObj([JsonField{ key: "gold"; val: json.JsonValue.Int(player.gold) }, JsonField{ key: "tickets"; val: json.JsonValue.Int(player.tickets) }, JsonField{ key: "guildTreasury"; val: json.JsonValue.Int(guild.treasury) }]).Stringify())
+			try ctx.EmitOutbox("arena.ticket_bought", JObj([
+				JsonField{ key: "playerId"; val: json.Value.Int(actorId) },
+				JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+				JsonField{ key: "count"; val: json.Value.Int(count) },
+			]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "gold"; val: json.Value.Int(player.gold) },
+				JsonField{ key: "tickets"; val: json.Value.Int(player.tickets) },
+				JsonField{ key: "guildTreasury"; val: json.Value.Int(guild.treasury) },
+			]).Stringify())
 		}
 	})
 
@@ -180,7 +214,10 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 			receiver.tickets += count
 			try ctx.Save(playerCodec, actorId, sender)
 			try ctx.Save(playerCodec, targetId, receiver)
-			.Ok(JObj([JsonField{ key: "senderTickets"; val: json.JsonValue.Int(sender.tickets) }, JsonField{ key: "receiverTickets"; val: json.JsonValue.Int(receiver.tickets) }]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "senderTickets"; val: json.Value.Int(sender.tickets) },
+				JsonField{ key: "receiverTickets"; val: json.Value.Int(receiver.tickets) },
+			]).Stringify())
 		}
 	})
 
@@ -252,8 +289,14 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 				rewardGold: rewardGold
 			}
 			try ctx.Save(matchCodec, matchId, rec)
-			try ctx.EmitOutbox("arena.match_started", JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(matchId) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(guildId) }]).Stringify())
-			.Ok(JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(matchId) }, JsonField{ key: "status"; val: json.JsonValue.Str("active") }]).Stringify())
+			try ctx.EmitOutbox("arena.match_started", JObj([
+				JsonField{ key: "matchId"; val: json.Value.Int(matchId) },
+				JsonField{ key: "guildId"; val: json.Value.Int(guildId) },
+			]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "matchId"; val: json.Value.Int(matchId) },
+				JsonField{ key: "status"; val: json.Value.Str("active") },
+			]).Stringify())
 		}
 	})
 
@@ -290,7 +333,10 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 			try ctx.Save(matchCodec, s.matchId, rec)
 			try ctx.Save(guildCodec, s.guildId, guild)
 			try ctx.EmitOutbox("arena.match_settled", payload)
-			.Ok(JObj([JsonField{ key: "matchId"; val: json.JsonValue.Int(s.matchId) }, JsonField{ key: "status"; val: json.JsonValue.Str(rec.status) }]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "matchId"; val: json.Value.Int(s.matchId) },
+				JsonField{ key: "status"; val: json.Value.Str(rec.status) },
+			]).Stringify())
 		}
 	})
 
@@ -312,7 +358,11 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 			player.gold += gold
 			player.wins += 1
 			try ctx.Save(playerCodec, targetPlayerId, player)
-			try ctx.EmitOutbox("arena.reward_granted", JObj([JsonField{ key: "playerId"; val: json.JsonValue.Int(targetPlayerId) }, JsonField{ key: "matchId"; val: json.JsonValue.Int(matchId) }, JsonField{ key: "gold"; val: json.JsonValue.Int(gold) }]).Stringify())
+			try ctx.EmitOutbox("arena.reward_granted", JObj([
+				JsonField{ key: "playerId"; val: json.Value.Int(targetPlayerId) },
+				JsonField{ key: "matchId"; val: json.Value.Int(matchId) },
+				JsonField{ key: "gold"; val: json.Value.Int(gold) },
+			]).Stringify())
 			.Ok(.())
 		}
 	})
@@ -336,7 +386,16 @@ pub fun BuildArenaRegistry() -> core.LogicRegistry ! core.Error {
 				.Some(g) => g
 				.None => return .Err(core.Error.Rejected("guild-not-found", "guild does not exist"))
 			}
-			.Ok(JObj([JsonField{ key: "playerId"; val: json.JsonValue.Int(player.id) }, JsonField{ key: "gold"; val: json.JsonValue.Int(player.gold) }, JsonField{ key: "tickets"; val: json.JsonValue.Int(player.tickets) }, JsonField{ key: "wins"; val: json.JsonValue.Int(player.wins) }, JsonField{ key: "guildId"; val: json.JsonValue.Int(guild.id) }, JsonField{ key: "guildName"; val: json.JsonValue.Str(guild.name) }, JsonField{ key: "guildTreasury"; val: json.JsonValue.Int(guild.treasury) }, JsonField{ key: "bossKills"; val: json.JsonValue.Int(guild.bossKills) }]).Stringify())
+			.Ok(JObj([
+				JsonField{ key: "playerId"; val: json.Value.Int(player.id) },
+				JsonField{ key: "gold"; val: json.Value.Int(player.gold) },
+				JsonField{ key: "tickets"; val: json.Value.Int(player.tickets) },
+				JsonField{ key: "wins"; val: json.Value.Int(player.wins) },
+				JsonField{ key: "guildId"; val: json.Value.Int(guild.id) },
+				JsonField{ key: "guildName"; val: json.Value.Str(guild.name) },
+				JsonField{ key: "guildTreasury"; val: json.Value.Int(guild.treasury) },
+				JsonField{ key: "bossKills"; val: json.Value.Int(guild.bossKills) },
+			]).Stringify())
 		}
 	})
 

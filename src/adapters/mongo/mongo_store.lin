@@ -111,7 +111,8 @@ def Config {
 		if self.attempts < 1 || self.attempts > 32 || self.commitAttempts < 1 || self.commitAttempts > 16 {
 			return .Err(core.Error.Invalid("mongo-config", "invalid retry attempt limits"))
 		}
-		if self.shardsCollection.Len() == 0 || self.entitiesCollection.Len() == 0 || self.receiptsCollection.Len() == 0 || self.outboxCollection.Len() == 0 {
+		if self.shardsCollection.Len() == 0 || self.entitiesCollection.Len() == 0 ||
+				self.receiptsCollection.Len() == 0 || self.outboxCollection.Len() == 0 {
 			return .Err(core.Error.Invalid("mongo-config", "collection names must not be empty"))
 		}
 		if self.receiptTtlSeconds < 0 {
@@ -133,11 +134,14 @@ pub struct MongoStore {
 }
 
 fun MapMongoError(err: mongo.Error) -> core.Error {
-	if err.kind == .Busy { return core.Error.Busy("mongo-busy", err.message) }
+	if err.kind == .Busy {
+		return core.Error.Busy("mongo-busy", err.message)
+	}
 	if err.kind == .Invalid {
 		return core.Error.Invalid("mongo-invalid", err.message)
 	}
-	if err.transient || err.retryable || err.commitUnknown || err.kind == .Connect || err.kind == .Uncertain || err.kind == .Duplicate {
+	if err.transient || err.retryable || err.commitUnknown || err.kind == .Connect ||
+			err.kind == .Uncertain || err.kind == .Duplicate {
 		return core.Error.Retryable("mongo-transient", err.message)
 	}
 	core.Error.Internal("mongo-error", err.message)
@@ -155,13 +159,17 @@ fun ReceiptId(shardId: I64, actorId: I64, requestId: I64) -> String {
 }
 
 fun OutboxId(intent: core.TxIntent, seq: I64) -> String {
-	intent.shardId.ToString() + ":" + intent.actorId.ToString() + ":" + intent.requestId.ToString() + ":" + seq.ToString()
+	intent.shardId.ToString() + ":" + intent.actorId.ToString() + ":" +
+		intent.requestId.ToString() + ":" + seq.ToString()
 }
 
 fun EncodePlayerEvents(events: List[core.PlayerEvent]) -> List[bson.Value] {
 	let items: List[bson.Value] = []
 	for ev in events {
-		let doc = bson.D().Long("targetPlayerId", ev.targetPlayerId).Str("name", ev.name).Str("payload", ev.payload)
+		let doc = bson.D()
+			.Long("targetPlayerId", ev.targetPlayerId)
+			.Str("name", ev.name)
+			.Str("payload", ev.payload)
 		items.Push(bson.Value.Object(doc))
 	}
 	items
@@ -193,7 +201,18 @@ fun DecodePlayerEvents(doc: bson.Document) -> List[core.PlayerEvent] ! mongo.Err
 }
 
 fun EncodeReceiptDoc(id: String, shardId: I64, r: core.Receipt, events: List[core.PlayerEvent]) -> bson.Document {
-	bson.D().Str("_id", id).Long("shardId", shardId).Long("actorId", r.actorId).Long("requestId", r.requestId).Str("command", r.command).Str("body", r.body).BoolVal("ok", r.ok).Str("reply", r.reply).Str("errorCode", r.errorCode).ArrayOf("playerEvents", EncodePlayerEvents(events)).Add("createdAt", bson.Value.DateTime(time.SystemTime.Now().UnixMillis()))
+	bson.D()
+		.Str("_id", id)
+		.Long("shardId", shardId)
+		.Long("actorId", r.actorId)
+		.Long("requestId", r.requestId)
+		.Str("command", r.command)
+		.Str("body", r.body)
+		.BoolVal("ok", r.ok)
+		.Str("reply", r.reply)
+		.Str("errorCode", r.errorCode)
+		.ArrayOf("playerEvents", EncodePlayerEvents(events))
+		.Add("createdAt", bson.Value.DateTime(time.SystemTime.Now().UnixMillis()))
 }
 
 fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
@@ -230,11 +249,25 @@ fun DecodeReceiptDoc(doc: bson.Document) -> runtime.TxResult ! mongo.Error {
 }
 
 fun EncodeEntityDoc(m: core.Mutation) -> bson.Document {
-	bson.D().Str("_id", m.key.KeyString()).Str("kind", m.key.kind).Long("entityId", m.key.id).Long("version", m.nextVersion).Str("data", m.data)
+	bson.D()
+		.Str("_id", m.key.KeyString())
+		.Str("kind", m.key.kind)
+		.Long("entityId", m.key.id)
+		.Long("version", m.nextVersion)
+		.Str("data", m.data)
 }
 
 fun EncodeOutboxDoc(id: String, intent: core.TxIntent, seq: I64, ev: core.OutboxEvent) -> bson.Document {
-	bson.D().Str("_id", id).Long("shardId", intent.shardId).Long("epoch", intent.epoch).Long("actorId", intent.actorId).Long("requestId", intent.requestId).Long("seq", seq).Str("topic", ev.topic).Str("payload", ev.payload).BoolVal("acked", false)
+	bson.D()
+		.Str("_id", id)
+		.Long("shardId", intent.shardId)
+		.Long("epoch", intent.epoch)
+		.Long("actorId", intent.actorId)
+		.Long("requestId", intent.requestId)
+		.Long("seq", seq)
+		.Str("topic", ev.topic)
+		.Str("payload", ev.payload)
+		.BoolVal("acked", false)
 }
 
 fun DecodeOutboxDoc(doc: bson.Document) -> runtime.OutboxRecord ! core.Error {
@@ -326,19 +359,39 @@ def MongoStore {
 	/// Idempotently creates required collections and indexes, including the
 	/// FIFO consumption index on `line_outbox`.
 	pub fun EnsureIndexes(self) -> Unit ! core.Error {
-		let outboxIdx = bson.D().Str("name", "idx_outbox_shard_acked_fifo").Doc("key", bson.D().Int("shardId", 1).Int("acked", 1).Int("epoch", 1).Int("requestId", 1).Int("seq", 1))
-		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.outboxCol).ArrayOf("indexes", [bson.Value.Object(outboxIdx)])))
+		let outboxIdx = bson.D()
+			.Str("name", "idx_outbox_shard_acked_fifo")
+			.Doc("key", bson.D()
+				.Int("shardId", 1)
+				.Int("acked", 1)
+				.Int("epoch", 1)
+				.Int("requestId", 1)
+				.Int("seq", 1))
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D()
+			.Str("createIndexes", self.outboxCol)
+			.ArrayOf("indexes", [bson.Value.Object(outboxIdx)])))
 
-		let receiptIdx = bson.D().Str("name", "idx_receipt_actor_req").Doc("key", bson.D().Int("shardId", 1).Int("actorId", 1).Int("requestId", 1)).BoolVal("unique", true)
+		let receiptIdx = bson.D()
+			.Str("name", "idx_receipt_actor_req")
+			.Doc("key", bson.D().Int("shardId", 1).Int("actorId", 1).Int("requestId", 1))
+			.BoolVal("unique", true)
 		let receiptIndexes: List[bson.Value] = [bson.Value.Object(receiptIdx)]
 		if self.receiptTtlSeconds > 0 {
-			let ttlIdx = bson.D().Str("name", "idx_receipt_ttl").Doc("key", bson.D().Int("createdAt", 1)).Long("expireAfterSeconds", self.receiptTtlSeconds)
+			let ttlIdx = bson.D()
+				.Str("name", "idx_receipt_ttl")
+				.Doc("key", bson.D().Int("createdAt", 1))
+				.Long("expireAfterSeconds", self.receiptTtlSeconds)
 			receiptIndexes.Push(bson.Value.Object(ttlIdx))
 		}
 		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.receiptsCol).ArrayOf("indexes", receiptIndexes)))
 
-		let entityIdx = bson.D().Str("name", "idx_entity_kind_id").Doc("key", bson.D().Int("kind", 1).Int("entityId", 1)).BoolVal("unique", true)
-		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D().Str("createIndexes", self.entitiesCol).ArrayOf("indexes", [bson.Value.Object(entityIdx)])))
+		let entityIdx = bson.D()
+			.Str("name", "idx_entity_kind_id")
+			.Doc("key", bson.D().Int("kind", 1).Int("entityId", 1))
+			.BoolVal("unique", true)
+		_ = try MapMongoResult[bson.Document](self.client.Command(bson.D()
+			.Str("createIndexes", self.entitiesCol)
+			.ArrayOf("indexes", [bson.Value.Object(entityIdx)])))
 		.Ok(.())
 	}
 
@@ -346,7 +399,13 @@ def MongoStore {
 	/// via majority-acknowledged `findAndModify` (`$inc` + upsert).
 	pub fun ClaimEpoch(self, shardId: I64) -> I64 ! core.Error {
 		let wc = bson.D().Str("w", "majority").Long("wtimeout", self.ioMs)
-		let cmd = bson.D().Str("findAndModify", self.shardsCol).Doc("query", bson.D().Long("_id", shardId)).Doc("update", bson.D().Doc("$inc", bson.D().Long("epoch", 1))).BoolVal("new", true).BoolVal("upsert", true).Doc("writeConcern", wc)
+		let cmd = bson.D()
+			.Str("findAndModify", self.shardsCol)
+			.Doc("query", bson.D().Long("_id", shardId))
+			.Doc("update", bson.D().Doc("$inc", bson.D().Long("epoch", 1)))
+			.BoolVal("new", true)
+			.BoolVal("upsert", true)
+			.Doc("writeConcern", wc)
 		let reply = try MapMongoResult[bson.Document](self.client.Command(cmd))
 		let valueDoc = match reply.Child("value") {
 			.Some(d) => d
@@ -359,26 +418,33 @@ def MongoStore {
 	}
 
 	/// Executes an idempotent, epoch-fenced multi-document snapshot transaction.
-	pub fun ExecuteTx(self, intent: core.TxIntent, keys: List[core.EntityKey], run: runtime.TxRunner) -> runtime.TxResult ! core.Error {
+	pub fun ExecuteTx(
+		self,
+		intent: core.TxIntent,
+		keys: List[core.EntityKey],
+		run: runtime.TxRunner,
+	) -> runtime.TxResult ! core.Error {
 		let rId = ReceiptId(intent.shardId, intent.actorId, intent.requestId)
 		let appErr = box Option[core.Error].None
 
-		let txRes = mongo.WithTransaction[runtime.TxResult](self.client, (tx) => {
+		let txRes = mongo.WithTransaction[runtime.TxResult](self.client) { tx =>
 			*appErr = .None
-
-			// 1. Shard epoch fencing check inside snapshot transaction.
 			let shardDoc = try tx.FindOne(self.shardsCol, bson.D().Long("_id", intent.shardId))
 			let curEpoch = match shardDoc {
+				// 1. Shard epoch fencing check inside snapshot transaction.
 				.Some(d) => d.Number("epoch") ?? 0
 				.None => 0
 			}
 			if curEpoch != intent.epoch {
-				*appErr = .Some(core.Error.Fenced("stale-epoch", "shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString()))
+				*appErr = .Some(core.Error.Fenced(
+					"stale-epoch",
+					"shard epoch mismatch: expected " + curEpoch.ToString() + ", got " + intent.epoch.ToString(),
+				))
 				return .Err(mongo.Failure(.Application, "fenced"))
 			}
-
-			// 2. Idempotent receipt lookup + id-reused mismatch detection.
 			if let .Some(rDoc) = try tx.FindOne(self.receiptsCol, bson.D().Str("_id", rId)) {
+
+				// 2. Idempotent receipt lookup + id-reused mismatch detection.
 				let decoded = try DecodeReceiptDoc(rDoc)
 				if decoded.receipt.command != intent.command || decoded.receipt.body != intent.body {
 					*appErr = .Some(core.Error.Invalid("id-reused", "request id reused with different command or body"))
@@ -386,10 +452,10 @@ def MongoStore {
 				}
 				return .Ok(decoded)
 			}
-
-			// 3. Batch load participant entities in a single `$in` round-trip.
 			let idValues: List[bson.Value] = []
 			for k in keys {
+
+				// 3. Batch load participant entities in a single `$in` round-trip.
 				idValues.Push(bson.Value.Text(k.KeyString()))
 			}
 			let filter = bson.D().Doc("_id", bson.D().ArrayOf("$in", idValues))
@@ -400,9 +466,9 @@ def MongoStore {
 					byId.Set(idStr, d)
 				}
 			}
-
 			let loaded: List[core.Snapshot] = []
 			for k in keys {
+
 				let ks = k.KeyString()
 				match byId.Get(ks) {
 					.Some(d) => {
@@ -425,10 +491,10 @@ def MongoStore {
 					}
 				}
 			}
-
-			// 4. Execute business logic against TxContext.
 			let ctx = box core.TxContext.New(loaded)
 			match run(ctx) {
+
+				// 4. Execute business logic against TxContext.
 				.Err(e) => {
 					if e.kind == .Rejected {
 						let rejected = core.Receipt{
@@ -453,11 +519,17 @@ def MongoStore {
 						if !m.existed {
 							try tx.Insert(self.entitiesCol, EncodeEntityDoc(m))
 						} else {
-							let mFilter = bson.D().Str("_id", m.key.KeyString()).Long("version", m.expectedVersion)
-							let mUpdate = bson.D().Doc("$set", bson.D().Long("version", m.nextVersion).Str("data", m.data))
+							let mFilter = bson.D()
+								.Str("_id", m.key.KeyString())
+								.Long("version", m.expectedVersion)
+							let mUpdate = bson.D()
+								.Doc("$set", bson.D().Long("version", m.nextVersion).Str("data", m.data))
 							let affected = try tx.Update(self.entitiesCol, mFilter, mUpdate, false)
 							if affected != 1 {
-								*appErr = .Some(core.Error.Retryable("write-conflict", "entity version conflict on " + m.key.KeyString()))
+								*appErr = .Some(core.Error.Retryable(
+									"write-conflict",
+									"entity version conflict on " + m.key.KeyString(),
+								))
 								return .Err(mongo.Failure(.Application, "write-conflict"))
 							}
 						}
@@ -485,7 +557,7 @@ def MongoStore {
 					.Ok(runtime.TxResult{ receipt: receipt; playerEvents: ctx.playerEvents; replayed: false })
 				}
 			}
-		})
+		}
 
 		match txRes {
 			.Ok(res) => .Ok(res)
@@ -552,7 +624,9 @@ def MongoStore {
 	}
 
 	pub fun AckOutbox(self, ids: List[String]) -> Unit ! core.Error {
-		if ids.Len() == 0 { return .Ok(.()) }
+		if ids.Len() == 0 {
+			return .Ok(.())
+		}
 		let idVals: List[bson.Value] = []
 		for id in ids {
 			idVals.Push(bson.Value.Text(id))

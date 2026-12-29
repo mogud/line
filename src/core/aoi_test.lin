@@ -5,10 +5,14 @@ import std.sync
 import std.testing
 
 fun ListEquals(a: List[I64], b: List[I64]) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i = 0
 	for i < a.Len() {
-		if a[i] != b[i] { return false }
+		if a[i] != b[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -44,7 +48,10 @@ fun TestAoiEnterMoveLeaveCrossCell(t: ^testing.Test) {
 
 	// Same-cell fast path: move id=2 within cell (1, 0) from (15, 5) to (19, 9)
 	let same = grid.Move(2, 19, 9)
-	t.Assert(same.entered.Len() == 0 && same.left.Len() == 0 && ListEquals(same.stay, [1, 3]), "same-cell move mismatch")
+	t.Assert(
+		same.entered.Len() == 0 && same.left.Len() == 0 && ListEquals(same.stay, [1, 3]),
+		"same-cell move mismatch",
+	)
 
 	// Cross-cell move: move id=2 from cell (1, 0) to cell (2, 0) at (22, 5)
 	// Old 3x3 covers x in [0, 1, 2]; new 3x3 covers x in [1, 2, 3].
@@ -57,7 +64,10 @@ fun TestAoiEnterMoveLeaveCrossCell(t: ^testing.Test) {
 
 	// Re-Enter on existing entity delegates to Move cleanly
 	let reenter = grid.Enter(2, 24, 5)
-	t.Assert(reenter.entered.Len() == 0 && reenter.left.Len() == 0 && ListEquals(reenter.stay, [3, 4]), "re-enter should behave like Move")
+	t.Assert(
+		reenter.entered.Len() == 0 && reenter.left.Len() == 0 && ListEquals(reenter.stay, [3, 4]),
+		"re-enter should behave like Move",
+	)
 
 	// Neighbors & QueryArea
 	t.Assert(ListEquals(grid.Neighbors(2), [3, 4]), "Neighbors(2) mismatch")
@@ -94,7 +104,10 @@ fun TestAoiNegativeCoordinatesFloorDiv(t: ^testing.Test) {
 
 	// Cell (-1, -1) has neighbors in [-2..0, -2..0]: sees 1, 2/3, 4, NOT 5 (cell 1,1).
 	t.Assert(ListEquals(grid.Neighbors(2), [1, 3, 4]), "cell (-1,-1) neighbors mismatch")
-	t.Assert(ListEquals(grid.Neighbors(3), [1, 2, 4]), "id=3 at (-1,-1) must share cell (-1,-1) with -10, not cell (0,0)")
+	t.Assert(
+		ListEquals(grid.Neighbors(3), [1, 2, 4]),
+		"id=3 at (-1,-1) must share cell (-1,-1) with -10, not cell (0,0)",
+	)
 
 	// Cell (-2, -2) sees only (-1, -1) = [2, 3], NOT (0, 0) = 4!
 	t.Assert(ListEquals(grid.Neighbors(1), [2, 3]), "cell (-2,-2) must NOT see cell (0,0)")

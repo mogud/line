@@ -48,11 +48,11 @@ fun NewStubStore() -> StubStoreHandle {
 	let store = Store{
 		claimEpoch: (shardId) => {
 			let next = box 0
-			mu.With((st) => {
+			mu.With { st =>
 				let cur = st.epochs.Get(shardId) ?? 0
 				*next = cur + 1
 				st.epochs.Set(shardId, *next)
-			})
+			}
 			.Ok(*next)
 		}
 		executeTx: (intent, keys, run) => {
@@ -60,7 +60,7 @@ fun NewStubStore() -> StubStoreHandle {
 			let err = box Option[core.Error].None
 			let loadedSnaps = box Option[List[core.Snapshot]].None
 			let rkey = intent.shardId.ToString() + ":" + intent.actorId.ToString() + ":" + intent.requestId.ToString()
-			mu.With((st) => {
+			mu.With { st =>
 				st.txCalls += 1
 				if st.forceFenced {
 					*err = .Some(core.Error.Fenced("fenced-test", "forced fence"))
@@ -102,7 +102,7 @@ fun NewStubStore() -> StubStoreHandle {
 					}
 				}
 				*loadedSnaps = .Some(loaded)
-			})
+			}
 			if let .Some(e) = *err {
 				return .Err(e)
 			}
@@ -115,7 +115,7 @@ fun NewStubStore() -> StubStoreHandle {
 			}
 			let ctx = box core.TxContext.New(snaps)
 			let runRes = run(ctx)
-			mu.With((st) => {
+			mu.With { st =>
 				match runRes {
 					.Ok(reply) => {
 						for m in (*ctx).Mutations() {
@@ -161,7 +161,7 @@ fun NewStubStore() -> StubStoreHandle {
 						}
 					}
 				}
-			})
+			}
 			if let .Some(e) = *err {
 				return .Err(e)
 			}
@@ -172,7 +172,7 @@ fun NewStubStore() -> StubStoreHandle {
 		}
 		readEntities: (keys) => {
 			let snaps: List[core.Snapshot] = []
-			mu.With((st) => {
+			mu.With { st =>
 				for k in keys {
 					let ks = k.KeyString()
 					match st.entities.Get(ks) {
@@ -185,7 +185,7 @@ fun NewStubStore() -> StubStoreHandle {
 						})
 					}
 				}
-			})
+			}
 			.Ok(snaps)
 		}
 		fetchOutbox: (_, _) => {
@@ -221,7 +221,7 @@ fun NewStubCoord() -> StubCoordHandle {
 	let coord = Coordinator{
 		acquireLease: (shardId, ownerId, _) => {
 			let ok = box false
-			mu.With((st) => {
+			mu.With { st =>
 				match st.leases.Get(shardId) {
 					.Some(cur) => {
 						if cur == ownerId {
@@ -233,82 +233,82 @@ fun NewStubCoord() -> StubCoordHandle {
 						*ok = true
 					}
 				}
-			})
+			}
 			.Ok(*ok)
 		}
 		renewLease: (shardId, ownerId, _) => {
 			let ok = box false
-			mu.With((st) => {
+			mu.With { st =>
 				if let .Some(cur) = st.leases.Get(shardId) {
 					if cur == ownerId {
 						*ok = true
 					}
 				}
-			})
+			}
 			.Ok(*ok)
 		}
 		releaseLease: (shardId, ownerId) => {
-			mu.With((st) => {
+			mu.With { st =>
 				if let .Some(cur) = st.leases.Get(shardId) {
 					if cur == ownerId {
 						_ = st.leases.Delete(shardId)
 					}
 				}
-			})
+			}
 			.Ok(.())
 		}
 		bindRoute: (playerId, route, _) => {
-			mu.With((st) => { st.routes.Set(playerId, route) })
+			mu.With { st => st.routes.Set(playerId, route) }
 			.Ok(.())
 		}
 		lookupRoute: (playerId) => {
 			let found = box Option[PlayerRoute].None
-			mu.With((st) => {
+			mu.With { st =>
 				*found = st.routes.Get(playerId)
-			})
+			}
 			.Ok(*found)
 		}
 		detachRoute: (playerId, sessionId) => {
-			mu.With((st) => {
+			mu.With { st =>
 				if let .Some(cur) = st.routes.Get(playerId) {
 					if cur.sessionId == sessionId {
 						_ = st.routes.Delete(playerId)
 					}
 				}
-			})
+			}
 			.Ok(.())
 		}
 		issueTicket: (ticket, _) => {
-			mu.With((st) => { st.tickets.Set(ticket.token, ticket) })
+			mu.With { st => st.tickets.Set(ticket.token, ticket) }
 			.Ok(.())
 		}
 		redeemTicket: (token) => {
 			let found = box Option[TicketRecord].None
-			mu.With((st) => {
+			mu.With { st =>
 				if let .Some(t) = st.tickets.Get(token) {
 					_ = st.tickets.Delete(token)
 					*found = .Some(t)
 				}
-			})
+			}
 			.Ok(*found)
 		}
 		registerHost: (host, _) => {
-			mu.With((st) => { st.hosts.Set(host.hostId, host) })
+			mu.With { st => st.hosts.Set(host.hostId, host) }
 			.Ok(.())
 		}
 		listHosts: () => {
 			let out: List[SceneHostInfo] = []
-			mu.With((st) => {
+			mu.With { st =>
 				for h in st.hosts.Values() {
 					out.Push(h)
 				}
-			})
+			}
 			.Ok(out)
 		}
 		removeHost: (hostId) => {
-			mu.With((st) => {
+			mu.With { st =>
 				_ = st.hosts.Delete(hostId)
-			})
+			}
 			.Ok(.())
 		}
 		close: () => {}
@@ -353,14 +353,15 @@ fun TestSessionCapacityPreRedeemAndActiveKick(t: ^testing.Test) {
 	sessions.SetEpoch(7)
 
 	let kicked1 = box atomic.Bool.New(false)
-	let h1 = match sessions.InstallSession(ch.coord, 101, "gw-1:7100", () => { (*kicked1).Store(true) }) {
+	let firstSession = sessions.InstallSession(ch.coord, 101, "gw-1:7100") { => (*kicked1).Store(true) }
+	let h1 = match firstSession {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail("install player 101 failed: " + e.ToString())
 			return
 		}
 	}
-	t.Assert(h1.sessionId >> 32 == 7, "sessionId must carry epoch")
+	t.Assert((h1.sessionId >> 32) == 7, "sessionId must carry epoch")
 	t.Assert(sessions.ActiveCount() == 1, "active count must be 1")
 
 	// Issue single-use ticket for player 202 while table is full (maxSessions = 1).
@@ -378,7 +379,8 @@ fun TestSessionCapacityPreRedeemAndActiveKick(t: ^testing.Test) {
 	}
 
 	// Capacity check MUST fail BEFORE redeeming tok-202.
-	match sessions.LoginWithTicket(ch.coord, 202, "tok-202", "gw-1:7100", () => {}) {
+	let login = sessions.LoginWithTicket(ch.coord, 202, "tok-202", "gw-1:7100") { => }
+	match login {
 		.Ok(_) => t.Fail("expected capacity rejection for player 202")
 		.Err(e) => t.Assert(e.code == "session-capacity", "expected session-capacity")
 	}
@@ -390,7 +392,8 @@ fun TestSessionCapacityPreRedeemAndActiveKick(t: ^testing.Test) {
 	}
 
 	// Same player (101) replacing self MUST succeed even at capacity, and actively kick old conn.
-	let h1New = match sessions.InstallSession(ch.coord, 101, "gw-2:7100", () => {}) {
+	let nextSession = sessions.InstallSession(ch.coord, 101, "gw-2:7100") { => }
+	let h1New = match nextSession {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail("replace player 101 failed: " + e.ToString())
@@ -510,9 +513,9 @@ fun TestSchedulerSerialRetryAndFencingDrain(t: ^testing.Test) {
 	t.Assert((*maxConcurrent).Load() == 1, "same-player commands and events must serialize")
 
 	// Retryable error retries within budget and succeeds.
-	sh.mu.With((st) => {
+	sh.mu.With { st =>
 		st.failRetryableRemaining = 2
-	})
+	}
 	match sched.SubmitCommand(1, 4, "inc", "2") {
 		.Ok(rec) => t.Assert(rec.reply == "20", "expected final reply 20, got: " + rec.reply)
 		.Err(e) => t.Fail("expected retryable command to succeed: " + e.ToString())
@@ -520,10 +523,10 @@ fun TestSchedulerSerialRetryAndFencingDrain(t: ^testing.Test) {
 
 	// Fenced error triggers immediate Drain + DrainHook.
 	let hookCalled = box atomic.Bool.New(false)
-	sched.RegisterDrainHook(() => { (*hookCalled).Store(true) })
-	sh.mu.With((st) => {
+	sched.RegisterDrainHook { => (*hookCalled).Store(true) }
+	sh.mu.With { st =>
 		st.forceFenced = true
-	})
+	}
 	match sched.SubmitCommand(1, 5, "inc", "1") {
 		.Ok(_) => t.Fail("expected Fenced error")
 		.Err(e) => t.Assert(e.IsFenced(), "expected ErrorKind.Fenced")
@@ -640,25 +643,31 @@ fun TestLogicGatewayLocalAndRemote(t: ^testing.Test) {
 @Test
 fun TestScenePlacementOptimisticSpread(t: ^testing.Test) {
 	let ch = NewStubCoord()
-	_ = match ch.coord.RegisterHost(SceneHostInfo{
-		hostId: "host-a"
-		advertiseAddr: "10.0.0.1:7200"
-		controlAddr: "10.0.0.1:7200"
-		activeRooms: 0
-		maxRooms: 2
-		draining: false
-	}, 10000) {
+	_ = match ch.coord.RegisterHost(
+		SceneHostInfo{
+			hostId: "host-a"
+			advertiseAddr: "10.0.0.1:7200"
+			controlAddr: "10.0.0.1:7200"
+			activeRooms: 0
+			maxRooms: 2
+			draining: false
+		},
+		10000,
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
-	_ = match ch.coord.RegisterHost(SceneHostInfo{
-		hostId: "host-b"
-		advertiseAddr: "10.0.0.2:7200"
-		controlAddr: "10.0.0.2:7200"
-		activeRooms: 0
-		maxRooms: 2
-		draining: false
-	}, 10000) {
+	_ = match ch.coord.RegisterHost(
+		SceneHostInfo{
+			hostId: "host-b"
+			advertiseAddr: "10.0.0.2:7200"
+			controlAddr: "10.0.0.2:7200"
+			activeRooms: 0
+			maxRooms: 2
+			draining: false
+		},
+		10000,
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
@@ -732,20 +741,26 @@ fun TestSceneHostAndGatewayEndToEndSettlement(t: ^testing.Test) {
 			}
 			onLeave: (_) => {}
 		}
-		core.RoomEngine.New(core.RoomConfig{
-			roomId: res.roomId
-			tickMs: 20
-			maxDurationMs: 5000
-			players: res.players
-		}, hooks)
+		core.RoomEngine.New(
+			core.RoomConfig{
+				roomId: res.roomId
+				tickMs: 20
+				maxDurationMs: 5000
+				players: res.players
+			},
+			hooks,
+		)
 	}
 
-	let host = match SceneHost.Start(hostCfg, ch.coord, factory, (outcome) => {
+	let hostResult = SceneHost.Start(hostCfg, ch.coord, factory) { outcome =>
 		let n = (*settleAttempts).FetchAdd(1) + 1
-		if n == 1 { return .Err(core.Error.Retryable("transient-sched", "retry me")) }
+		if n == 1 {
+			return .Err(core.Error.Retryable("transient-sched", "retry me"))
+		}
 		_ = settledCh.TrySend(outcome)
 		.Ok(.())
-	}) {
+	}
+	let host = match hostResult {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -876,15 +891,19 @@ fun TestSceneHostReconnectPreservesNewStream(t: ^testing.Test) {
 			}
 			onLeave: (_) => {}
 		}
-		core.RoomEngine.New(core.RoomConfig{
-			roomId: res.roomId
-			tickMs: 20
-			maxDurationMs: 5000
-			players: res.players
-		}, hooks)
+		core.RoomEngine.New(
+			core.RoomConfig{
+				roomId: res.roomId
+				tickMs: 20
+				maxDurationMs: 5000
+				players: res.players
+			},
+			hooks,
+		)
 	}
 
-	let host = match SceneHost.Start(hostCfg, ch.coord, factory, (_) => { .Ok(.()) }) {
+	let hostResult = SceneHost.Start(hostCfg, ch.coord, factory) { _ => .Ok(.()) }
+	let host = match hostResult {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -928,14 +947,17 @@ fun TestSceneHostReconnectPreservesNewStream(t: ^testing.Test) {
 
 	// Issue a second single-use ticket for player 77 reconnect.
 	let tok2 = "scene:reconnect:701:77"
-	match ch.coord.IssueTicket(TicketRecord{
-		token: tok2
-		kind: "scene"
-		playerId: 77
-		targetId: 701
-		targetAddr: activated.advertiseAddr
-		meta: hostCfg.hostId
-	}, 10000) {
+	match ch.coord.IssueTicket(
+		TicketRecord{
+			token: tok2
+			kind: "scene"
+			playerId: 77
+			targetId: 701
+			targetAddr: activated.advertiseAddr
+			meta: hostCfg.hostId
+		},
+		10000,
+	) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail(e.ToString())
 	}
@@ -1144,9 +1166,9 @@ fun TestExecuteQueryBypassScheduler(t: ^testing.Test) {
 	_ = <-inHold
 
 	let txBefore = box 0
-	sh.mu.With((st) => {
+	sh.mu.With { st =>
 		*txBefore = st.txCalls
-	})
+	}
 
 	// Send "query" frame while player 1's Scheduler mailbox is blocked!
 	// Must complete immediately without touching Scheduler or ExecuteTx.
@@ -1164,9 +1186,9 @@ fun TestExecuteQueryBypassScheduler(t: ^testing.Test) {
 	}
 
 	let txAfter = box 0
-	sh.mu.With((st) => {
+	sh.mu.With { st =>
 		*txAfter = st.txCalls
-	})
+	}
 	t.Assert(*txAfter == *txBefore, "query must not invoke Store.ExecuteTx")
 
 	// Unblock held command cleanly.
@@ -1230,7 +1252,10 @@ fun TestProbeServerHealthAndReadiness(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match HttpGetRaw(probe.Port(), "/readyz") {
-		.Ok(r) => t.Assert(r.StartsWith("HTTP/1.1 503 Service Unavailable"), "expected 503 on /readyz before ready, got: " + r)
+		.Ok(r) => t.Assert(
+			r.StartsWith("HTTP/1.1 503 Service Unavailable"),
+			"expected 503 on /readyz before ready, got: " + r,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match HttpGetRaw(probe.Port(), "/unknown") {
@@ -1252,18 +1277,27 @@ fun TestProbeServerHealthAndReadiness(t: ^testing.Test) {
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match HttpGetRaw(probe.Port(), "/readyz") {
-		.Ok(r) => t.Assert(r.StartsWith("HTTP/1.1 503 Service Unavailable"), "expected 503 on /readyz while draining, got: " + r)
+		.Ok(r) => t.Assert(
+			r.StartsWith("HTTP/1.1 503 Service Unavailable"),
+			"expected 503 on /readyz while draining, got: " + r,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 
 	// Dead -> /healthz 503, /readyz 503.
 	health.SetDead()
 	match HttpGetRaw(probe.Port(), "/healthz") {
-		.Ok(r) => t.Assert(r.StartsWith("HTTP/1.1 503 Service Unavailable"), "expected 503 on /healthz when dead, got: " + r)
+		.Ok(r) => t.Assert(
+			r.StartsWith("HTTP/1.1 503 Service Unavailable"),
+			"expected 503 on /healthz when dead, got: " + r,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 	match HttpGetRaw(probe.Port(), "/readyz") {
-		.Ok(r) => t.Assert(r.StartsWith("HTTP/1.1 503 Service Unavailable"), "expected 503 on /readyz when dead, got: " + r)
+		.Ok(r) => t.Assert(
+			r.StartsWith("HTTP/1.1 503 Service Unavailable"),
+			"expected 503 on /readyz when dead, got: " + r,
+		)
 		.Err(e) => t.Fail(e.ToString())
 	}
 }
@@ -1476,12 +1510,15 @@ fun MakeTaggedRoomFactory(tag: String) -> RoomFactory {
 			}
 			onLeave: (_) => {}
 		}
-		core.RoomEngine.New(core.RoomConfig{
-			roomId: res.roomId
-			tickMs: 20
-			maxDurationMs: 5000
-			players: res.players
-		}, hooks)
+		core.RoomEngine.New(
+			core.RoomConfig{
+				roomId: res.roomId
+				tickMs: 20
+				maxDurationMs: 5000
+				players: res.players
+			},
+			hooks,
+		)
 	}
 }
 
@@ -1497,7 +1534,8 @@ fun TestSceneGatewaySeamlessCrossHostHandoff(t: ^testing.Test) {
 	hostACfg.net.advertisePort = 0
 	hostACfg.heartbeatMs = 200
 	hostACfg.hostTtlMs = 2000
-	let hostA = match SceneHost.Start(hostACfg, ch.coord, MakeTaggedRoomFactory("hostA"), (_) => { .Ok(.()) }) {
+	let startA = SceneHost.Start(hostACfg, ch.coord, MakeTaggedRoomFactory("hostA")) { _ => .Ok(.()) }
+	let hostA = match startA {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -1516,7 +1554,8 @@ fun TestSceneGatewaySeamlessCrossHostHandoff(t: ^testing.Test) {
 	hostBCfg.net.advertisePort = 0
 	hostBCfg.heartbeatMs = 200
 	hostBCfg.hostTtlMs = 2000
-	let hostB = match SceneHost.Start(hostBCfg, ch.coord, MakeTaggedRoomFactory("hostB"), (_) => { .Ok(.()) }) {
+	let startB = SceneHost.Start(hostBCfg, ch.coord, MakeTaggedRoomFactory("hostB")) { _ => .Ok(.()) }
+	let hostB = match startB {
 		.Ok(h) => h
 		.Err(e) => {
 			t.Fail(e.ToString())
@@ -1565,22 +1604,28 @@ fun TestSceneGatewaySeamlessCrossHostHandoff(t: ^testing.Test) {
 	// Issue single-use scene tickets for Room 1 (Host A) and Room 2 (Host B).
 	let tok1 = "scene:handoff:1:55"
 	let tok2 = "scene:handoff:2:55"
-	_ = ch.coord.IssueTicket(TicketRecord{
-		token: tok1
-		kind: "scene"
-		playerId: 55
-		targetId: 1
-		targetAddr: hostA.AdvertiseAddr()
-		meta: ""
-	}, 10000)
-	_ = ch.coord.IssueTicket(TicketRecord{
-		token: tok2
-		kind: "scene"
-		playerId: 55
-		targetId: 2
-		targetAddr: hostB.AdvertiseAddr()
-		meta: ""
-	}, 10000)
+	_ = ch.coord.IssueTicket(
+		TicketRecord{
+			token: tok1
+			kind: "scene"
+			playerId: 55
+			targetId: 1
+			targetAddr: hostA.AdvertiseAddr()
+			meta: ""
+		},
+		10000,
+	)
+	_ = ch.coord.IssueTicket(
+		TicketRecord{
+			token: tok2
+			kind: "scene"
+			playerId: 55
+			targetId: 2
+			targetAddr: hostB.AdvertiseAddr()
+			meta: ""
+		},
+		10000,
+	)
 
 	var sgCfg = GatewayConfig.Default(0)
 	sgCfg.net.bindHost = "127.0.0.1"
@@ -1697,10 +1742,10 @@ fun TestSchedulerDisconnectHookFiresOnlyForActiveSession(t: ^testing.Test) {
 
 	let events = Channel[String].New(8)
 	let count = box atomic.I64.New(0)
-	sched.SetOnDisconnect((shardId, playerId) => {
+	sched.SetOnDisconnect { shardId, playerId =>
 		_ = (*count).FetchAdd(1)
 		_ = events.TrySend(shardId.ToString() + ":" + playerId.ToString())
-	})
+	}
 
 	var gcfg = GatewayConfig.Default(0)
 	gcfg.net.bindHost = "127.0.0.1"
@@ -1849,7 +1894,10 @@ fun TestExecuteActionAndZeroKeyQuerySkipStoreAndScheduler(t: ^testing.Test) {
 	_ = c.WriteFrame(core.Frame{ kind: "act"; id: 1; body: "fast_ping\nhello" })
 	match c.ReadFrame() {
 		.Ok(f) => {
-			t.Assert(f.kind == "ok" && f.id == 1 && f.body == "act:123:hello", "unexpected act reply: " + f.kind + ":" + f.body)
+			t.Assert(
+				f.kind == "ok" && f.id == 1 && f.body == "act:123:hello",
+				"unexpected act reply: " + f.kind + ":" + f.body,
+			)
 		}
 		.Err(e) => t.Fail(e.ToString())
 	}
@@ -1868,7 +1916,10 @@ fun TestExecuteActionAndZeroKeyQuerySkipStoreAndScheduler(t: ^testing.Test) {
 	_ = c.WriteFrame(core.Frame{ kind: "query"; id: 3; body: "mem_status\nping" })
 	match c.ReadFrame() {
 		.Ok(f) => {
-			t.Assert(f.kind == "ok" && f.id == 3 && f.body == "mem:123:ping", "unexpected zero-key query reply: " + f.kind + ":" + f.body)
+			t.Assert(
+				f.kind == "ok" && f.id == 3 && f.body == "mem:123:ping",
+				"unexpected zero-key query reply: " + f.kind + ":" + f.body,
+			)
 		}
 		.Err(e) => t.Fail(e.ToString())
 	}

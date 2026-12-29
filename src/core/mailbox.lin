@@ -34,7 +34,9 @@ def KeyQueue {
 	}
 
 	fun Front(self) -> ?I64 {
-		if self.head >= self.ids.Len() { return .None }
+		if self.head >= self.ids.Len() {
+			return .None
+		}
 		.Some(self.ids[self.head])
 	}
 
@@ -43,7 +45,9 @@ def KeyQueue {
 	}
 
 	fun PopFront(var self) -> ?I64 {
-		if self.head >= self.ids.Len() { return .None }
+		if self.head >= self.ids.Len() {
+			return .None
+		}
 		let id = self.ids[self.head]
 		self.head += 1
 		if self.head >= self.ids.Len() {
@@ -96,11 +100,15 @@ def Mailbox {
 	}
 
 	fun IsReady(self, job: Entry) -> Bool {
-		if job.running { return false }
+		if job.running {
+			return false
+		}
 		for k in job.keys {
 			match self.keyQueues.Get(k) {
 				.Some(kq) => {
-					if kq.Front() != .Some(job.id) { return false }
+					if kq.Front() != .Some(job.id) {
+						return false
+					}
 				}
 				.None => return false
 			}
@@ -217,8 +225,12 @@ def Mailbox {
 	/// Returns `.None` if stale permit or retry budget is exhausted.
 	pub fun Retry(var self, p: Permit, maxAttempts: I64) -> ?Permit {
 		if let .Some(job) = self.jobs.Get(p.id) {
-			if !job.running || job.attempt != p.attempt { return .None }
-			if job.attempt >= maxAttempts { return .None }
+			if !job.running || job.attempt != p.attempt {
+				return .None
+			}
+			if job.attempt >= maxAttempts {
+				return .None
+			}
 			var updated = job
 			updated.attempt += 1
 			self.jobs.Set(p.id, updated)
@@ -233,7 +245,9 @@ def Mailbox {
 			.Some(j) => j
 			.None => return false
 		}
-		if !job.running || job.attempt != p.attempt { return false }
+		if !job.running || job.attempt != p.attempt {
+			return false
+		}
 		_ = self.jobs.Delete(p.id)
 
 		let candidates: List[I64] = []

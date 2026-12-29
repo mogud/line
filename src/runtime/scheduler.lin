@@ -97,7 +97,7 @@ fun BuildMailboxKeys(playerId: I64, keys: List[core.EntityKey]) -> List[String] 
 /// replay of the parent command delivers the event idempotently (at-most-once).
 fun DeriveEventRequestId(parentActorId: I64, parentRequestId: I64, index: I64) -> I64 {
 	let hi: I64 = 1 << 60
-	hi | (parentActorId & 65535) << 40 | (parentRequestId & 1073741823) << 10 | index + 1 & 1023
+	hi | ((parentActorId & 65535) << 40) | ((parentRequestId & 1073741823) << 10) | (index + 1 & 1023)
 }
 
 def Scheduler {
@@ -131,13 +131,13 @@ def Scheduler {
 	/// Registers a hook invoked immediately when `Drain` begins (e.g. closing listeners).
 	pub fun RegisterDrainHook(self, hook: DrainHook) {
 		let alreadyDraining = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining {
 				*alreadyDraining = true
 			} else {
 				st.drainHooks.Push(hook)
 			}
-		})
+		}
 		if *alreadyDraining {
 			hook()
 		}
@@ -145,9 +145,9 @@ def Scheduler {
 
 	pub fun Epoch(self) -> I64 {
 		let ep = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			*ep = st.epoch
-		})
+		}
 		*ep
 	}
 
@@ -175,9 +175,9 @@ def Scheduler {
 	/// Registers a lifecycle callback invoked with `(shardId, playerId)` when an
 	/// active player session disconnects (never fired for superseded stale connections).
 	pub fun SetOnDisconnect(self, cb: DisconnectCallback) {
-		self.onDisconnect.With((slot) => {
+		self.onDisconnect.With { slot =>
 			*slot = Option[DisconnectCallback].Some(cb)
-		})
+		}
 	}
 
 	/// Unregisters the active push callback for `(playerId, sessionId)`.
@@ -187,9 +187,9 @@ def Scheduler {
 		let removed = self.sessions.UnregisterPush(playerId, sessionId)
 		if removed {
 			let cbOpt = box Option[DisconnectCallback].None
-			self.onDisconnect.With((slot) => {
+			self.onDisconnect.With { slot =>
 				*cbOpt = *slot
-			})
+			}
 			if let .Some(cb) = *cbOpt {
 				cb(self.cfg.shardId, playerId)
 			}
@@ -213,11 +213,11 @@ def Scheduler {
 		}
 		self.sessions.SetEpoch(epoch)
 		(*self.drainingFlag).Store(false)
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			st.started = true
 			st.draining = false
 			st.epoch = epoch
-		})
+		}
 		self.health.SetReady(true)
 		self.leaseWg.Add(1)
 		_ = spawn {
@@ -230,7 +230,11 @@ def Scheduler {
 	}
 
 	fun leaseLoop(self) {
-		let stepMs = if self.cfg.leaseRenewMs < 20 { 20 } else { self.cfg.leaseRenewMs }
+		let stepMs = if self.cfg.leaseRenewMs < 20 {
+			20
+		} else {
+			self.cfg.leaseRenewMs
+		}
 		let sliceMs: I64 = 25
 		for true {
 			var waited: I64 = 0
@@ -240,8 +244,14 @@ def Scheduler {
 					.Closed => return
 					.Empty => {}
 				}
-				if self.IsDraining() { return }
-				let chunk = if stepMs - waited < sliceMs { stepMs - waited } else { sliceMs }
+				if self.IsDraining() {
+					return
+				}
+				let chunk = if stepMs - waited < sliceMs {
+					stepMs - waited
+				} else {
+					sliceMs
+				}
 				time.SleepMillis(chunk)
 				waited += chunk
 			}
@@ -250,7 +260,9 @@ def Scheduler {
 				.Closed => return
 				.Empty => {}
 			}
-			if self.IsDraining() { return }
+			if self.IsDraining() {
+				return
+			}
 			match self.coord.RenewLease(self.cfg.shardId, self.cfg.nodeId, self.cfg.leaseTtlMs) {
 				.Ok(renewed) => {
 					if !renewed {
@@ -267,7 +279,13 @@ def Scheduler {
 	}
 
 	/// Submits an out-of-game player command into the shard's serial `Mailbox`.
-	pub fun SubmitCommand(self, actorId: I64, requestId: I64, command: String, body: String) -> core.Receipt ! core.Error {
+	pub fun SubmitCommand(
+		self,
+		actorId: I64,
+		requestId: I64,
+		command: String,
+		body: String,
+	) -> core.Receipt ! core.Error {
 		if actorId <= 0 || requestId <= 0 || command.Len() == 0 {
 			return .Err(core.Error.Invalid("command-args", "actorId > 0, requestId > 0, non-empty command required"))
 		}
@@ -277,7 +295,13 @@ def Scheduler {
 
 	/// Submits an internal serial player event (e.g. match settlement reward) into
 	/// the target player's `Mailbox`, serialized with their external commands.
-	pub fun SubmitEvent(self, targetPlayerId: I64, requestId: I64, eventName: String, payload: String) -> core.Receipt ! core.Error {
+	pub fun SubmitEvent(
+		self,
+		targetPlayerId: I64,
+		requestId: I64,
+		eventName: String,
+		payload: String,
+	) -> core.Receipt ! core.Error {
 		if targetPlayerId <= 0 || requestId <= 0 || eventName.Len() == 0 {
 			return .Err(core.Error.Invalid("event-args", "targetPlayerId > 0, requestId > 0, non-empty eventName required"))
 		}
@@ -285,13 +309,21 @@ def Scheduler {
 		self.submitJob(true, targetPlayerId, requestId, eventName, payload, keys)
 	}
 
-	fun submitJob(self, isEvent: Bool, actorId: I64, requestId: I64, name: String, body: String, keys: List[core.EntityKey]) -> core.Receipt ! core.Error {
+	fun submitJob(
+		self,
+		isEvent: Bool,
+		actorId: I64,
+		requestId: I64,
+		name: String,
+		body: String,
+		keys: List[core.EntityKey],
+	) -> core.Receipt ! core.Error {
 		let mailboxKeys = BuildMailboxKeys(actorId, keys)
 		let resultCh = Channel[JobResult].New(1)
 		let ready: List[ReadyJob] = []
 		let enqueueErr = box Option[core.Error].None
 
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining {
 				*enqueueErr = .Some(core.Error.Busy("draining", "scheduler is draining"))
 				return
@@ -333,7 +365,7 @@ def Scheduler {
 					*enqueueErr = .Some(e)
 				}
 			}
-		})
+		}
 
 		if let .Some(e) = *enqueueErr {
 			return .Err(e)
@@ -346,7 +378,9 @@ def Scheduler {
 
 		match <-resultCh {
 			.Some(res) => {
-				if res.ok { return .Ok(res.receipt) }
+				if res.ok {
+					return .Ok(res.receipt)
+				}
 				.Err(res.err)
 			}
 			.None => .Err(core.Error.Busy("draining", "scheduler closed before result"))
@@ -356,7 +390,11 @@ def Scheduler {
 	fun runJob(self, initialPermit: core.Permit, job: PendingJob) {
 		var permit = initialPermit
 		for true {
-			let execRes = if job.isEvent { self.worker.ExecuteEvent(job.intent, job.keys) } else { self.worker.ExecuteCommand(job.intent, job.keys) }
+			let execRes = if job.isEvent {
+				self.worker.ExecuteEvent(job.intent, job.keys)
+			} else {
+				self.worker.ExecuteCommand(job.intent, job.keys)
+			}
 
 			match execRes {
 				.Ok(outcome) => {
@@ -376,14 +414,14 @@ def Scheduler {
 						// Resolve only this permit WITHOUT popping nextWave so queued jobs
 						// remain eligible for Drain() cancellation and inFlight never leaks.
 						let nowIdle = box false
-						self.mu.With((st) => {
+						self.mu.With { st =>
 							_ = st.mailbox.Resolve(permit)
 							_ = st.pending.Delete(permit.id)
 							st.inFlight -= 1
 							if st.draining && st.inFlight <= 0 {
 								*nowIdle = true
 							}
-						})
+						}
 						if *nowIdle {
 							_ = self.idleCh.TrySend(1)
 						}
@@ -393,11 +431,11 @@ def Scheduler {
 					}
 					if err.IsRetryable() {
 						let nextPermit = box Option[core.Permit].None
-						self.mu.With((st) => {
+						self.mu.With { st =>
 							if !st.draining {
 								*nextPermit = st.mailbox.Retry(permit, self.cfg.maxAttempts)
 							}
-						})
+						}
 						if let .Some(np) = *nextPermit {
 							let backoff = self.cfg.retryBackoffMs * np.attempt
 							if backoff > 0 {
@@ -423,7 +461,7 @@ def Scheduler {
 	fun completeJob(self, permit: core.Permit) -> List[ReadyJob] {
 		let ready: List[ReadyJob] = []
 		let nowIdle = box false
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			_ = st.mailbox.Resolve(permit)
 			_ = st.pending.Delete(permit.id)
 			st.inFlight -= 1
@@ -444,7 +482,7 @@ def Scheduler {
 					.None => break
 				}
 			}
-		})
+		}
 		if *nowIdle {
 			_ = self.idleCh.TrySend(1)
 		}
@@ -474,7 +512,7 @@ def Scheduler {
 		let alreadyDraining = box false
 		let remainingInFlight = box 0
 
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining {
 				*alreadyDraining = true
 				return
@@ -494,9 +532,11 @@ def Scheduler {
 				}
 			}
 			*remainingInFlight = st.inFlight
-		})
+		}
 
-		if *alreadyDraining { return }
+		if *alreadyDraining {
+			return
+		}
 
 		// Signal lease loop to stop immediately.
 		_ = self.stopLeaseCh.TrySend(1)
@@ -526,10 +566,12 @@ def Scheduler {
 					.Empty => {}
 				}
 				let cur = box 0
-				self.mu.With((st) => {
+				self.mu.With { st =>
 					*cur = st.inFlight
-				})
-				if *cur <= 0 { break }
+				}
+				if *cur <= 0 {
+					break
+				}
 				time.SleepMillis(5)
 			}
 		}

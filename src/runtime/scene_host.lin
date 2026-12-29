@@ -100,7 +100,12 @@ fun PruneExpiredReservationsLocked(st: ^SceneHostState, nowNs: I64) {
 def SceneHost {
 	/// Starts a SceneHost listening for `transport.Link` connections from SceneGateways
 	/// and publishing periodic capacity heartbeats to `Coordinator`.
-	pub fun Start(cfg: SceneHostConfig, coord: Coordinator, factory: RoomFactory, onSettlement: SettlementCallback) -> SceneHost ! core.Error {
+	pub fun Start(
+		cfg: SceneHostConfig,
+		coord: Coordinator,
+		factory: RoomFactory,
+		onSettlement: SettlementCallback,
+	) -> SceneHost ! core.Error {
 		try cfg.Validate()
 		let srv = try transport.Server.Listen(transport.ServerOptions{
 			host: cfg.net.bindHost
@@ -130,7 +135,7 @@ def SceneHost {
 		}
 		host.health.SetReady(true)
 
-		host.server.Start((conn) => { host.serveMuxLink(conn) })
+		host.server.Start { conn => host.serveMuxLink(conn) }
 		host.hbWg.Add(1)
 		_ = spawn {
 			defer {
@@ -146,16 +151,24 @@ def SceneHost {
 	}
 
 	pub fun AdvertiseAddr(self) -> String {
-		let advHost = if self.cfg.net.advertiseHost.Len() > 0 { self.cfg.net.advertiseHost } else { self.cfg.net.bindHost }
-		let advPort = if self.cfg.net.advertisePort > 0 { self.cfg.net.advertisePort } else { self.server.Port() }
+		let advHost = if self.cfg.net.advertiseHost.Len() > 0 {
+			self.cfg.net.advertiseHost
+		} else {
+			self.cfg.net.bindHost
+		}
+		let advPort = if self.cfg.net.advertisePort > 0 {
+			self.cfg.net.advertisePort
+		} else {
+			self.server.Port()
+		}
 		advHost + ":" + advPort.ToString()
 	}
 
 	pub fun ActiveRoomCount(self) -> I64 {
 		let n = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			*n = st.rooms.Len()
-		})
+		}
 		*n
 	}
 
@@ -170,22 +183,29 @@ def SceneHost {
 
 	fun publishHostInfo(self, draining: Bool) -> Unit ! core.Error {
 		let count = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			*count = st.rooms.Len() + st.reservations.Len()
-		})
+		}
 		let addr = self.AdvertiseAddr()
-		self.coord.RegisterHost(SceneHostInfo{
-			hostId: self.cfg.hostId
-			advertiseAddr: addr
-			controlAddr: addr
-			activeRooms: *count
-			maxRooms: self.cfg.maxRooms
-			draining: draining
-		}, self.cfg.hostTtlMs)
+		self.coord.RegisterHost(
+			SceneHostInfo{
+				hostId: self.cfg.hostId
+				advertiseAddr: addr
+				controlAddr: addr
+				activeRooms: *count
+				maxRooms: self.cfg.maxRooms
+				draining: draining
+			},
+			self.cfg.hostTtlMs,
+		)
 	}
 
 	fun heartbeatLoop(self) {
-		let stepMs = if self.cfg.heartbeatMs < 20 { 20 } else { self.cfg.heartbeatMs }
+		let stepMs = if self.cfg.heartbeatMs < 20 {
+			20
+		} else {
+			self.cfg.heartbeatMs
+		}
 		let sliceMs: I64 = 25
 		for !(*self.stopping).Load() {
 			var waited: I64 = 0
@@ -195,12 +215,20 @@ def SceneHost {
 					.Closed => return
 					.Empty => {}
 				}
-				if (*self.stopping).Load() { return }
-				let chunk = if stepMs - waited < sliceMs { stepMs - waited } else { sliceMs }
+				if (*self.stopping).Load() {
+					return
+				}
+				let chunk = if stepMs - waited < sliceMs {
+					stepMs - waited
+				} else {
+					sliceMs
+				}
 				time.SleepMillis(chunk)
 				waited += chunk
 			}
-			if (*self.stopping).Load() { return }
+			if (*self.stopping).Load() {
+				return
+			}
 			let draining = self.health.IsDraining()
 			_ = self.publishHostInfo(draining)
 		}
@@ -212,10 +240,14 @@ def SceneHost {
 		if res.roomId <= 0 {
 			return .Err(core.Error.Invalid("prepare", "roomId > 0 required"))
 		}
-		let ttl = if res.ttlMs > 0 { res.ttlMs } else { self.cfg.reservationTtlMs }
+		let ttl = if res.ttlMs > 0 {
+			res.ttlMs
+		} else {
+			self.cfg.reservationTtlMs
+		}
 		let nowNs = time.NowNanos()
 		let err = box Option[core.Error].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			PruneExpiredReservationsLocked(st, nowNs)
 			if st.draining {
 				*err = .Some(core.Error.Busy("draining", "scene host is draining"))
@@ -230,7 +262,7 @@ def SceneHost {
 				return
 			}
 			st.reservations.Set(res.roomId, PendingReservation{ res: res; expiresAtNs: nowNs + ttl * 1000000 })
-		})
+		}
 		match *err {
 			.Some(e) => .Err(e)
 			.None => .Ok(.())
@@ -242,7 +274,7 @@ def SceneHost {
 		let nowNs = time.NowNanos()
 		let pendingOpt = box Option[PendingReservation].None
 		let err = box Option[core.Error].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			PruneExpiredReservationsLocked(st, nowNs)
 			match st.reservations.Get(roomId) {
 				.Some(p) => {
@@ -253,7 +285,7 @@ def SceneHost {
 					*err = .Some(core.Error.Rejected("reservation-missing", "room reservation missing or expired"))
 				}
 			}
-		})
+		}
 		if let .Some(e) = *err {
 			return .Err(e)
 		}
@@ -265,14 +297,14 @@ def SceneHost {
 		let engine = try self.factory(pending.res)
 		let cmdCh = Channel[RoomCmd].New(1024)
 		let drainErr = box Option[core.Error].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if st.draining || (*self.stopping).Load() {
 				*drainErr = .Some(core.Error.Busy("draining", "scene host is draining"))
 				return
 			}
 			st.rooms.Set(roomId, ActiveRoom{ roomId: roomId; cmdCh: cmdCh })
 			self.roomWg.Add(1)
-		})
+		}
 		if let .Some(e) = *drainErr {
 			return .Err(e)
 		}
@@ -287,9 +319,9 @@ def SceneHost {
 
 	/// Releases an unactivated reservation.
 	pub fun Release(self, roomId: I64) -> Unit ! core.Error {
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			_ = st.reservations.Delete(roomId)
-		})
+		}
 		.Ok(.())
 	}
 
@@ -297,16 +329,26 @@ def SceneHost {
 	/// `(nextHostAddr, nextRoomId)` using single-use `nextToken`. Sends the `"handoff"`
 	/// control message on the player's mux stream in FIFO order, unbinds the player
 	/// from the current room, and closes the old stream.
-	pub fun HandoffPlayer(self, roomId: I64, playerId: I64, nextHostAddr: String, nextRoomId: I64, nextToken: String) -> Unit ! core.Error {
+	pub fun HandoffPlayer(
+		self,
+		roomId: I64,
+		playerId: I64,
+		nextHostAddr: String,
+		nextRoomId: I64,
+		nextToken: String,
+	) -> Unit ! core.Error {
 		if roomId <= 0 || playerId <= 0 || nextHostAddr.Len() == 0 || nextRoomId <= 0 || nextToken.Len() == 0 {
-			return .Err(core.Error.Invalid("handoff", "roomId, playerId, nextRoomId > 0 and non-empty nextHostAddr/nextToken required"))
+			return .Err(core.Error.Invalid(
+				"handoff",
+				"roomId, playerId, nextRoomId > 0 and non-empty nextHostAddr/nextToken required",
+			))
 		}
 		let cmdChOpt = box Option[Channel[RoomCmd]].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(r) = st.rooms.Get(roomId) {
 				*cmdChOpt = .Some(r.cmdCh)
 			}
-		})
+		}
 		let cmdCh = match *cmdChOpt {
 			.Some(ch) => ch
 			.None => return .Err(core.Error.Rejected("room-not-found", "room is not active"))
@@ -318,7 +360,9 @@ def SceneHost {
 		}
 		match <-replyCh {
 			.Some(ok) => {
-				if ok { return .Ok(.()) }
+				if ok {
+					return .Ok(.())
+				}
 				.Err(core.Error.Rejected("player-not-bound", "player is not bound in room"))
 			}
 			.None => .Err(core.Error.Rejected("room-sealed", "room ended before handoff"))
@@ -327,16 +371,23 @@ def SceneHost {
 
 	/// Non-blocking handoff request safe to invoke from inside `RoomHooks.onInput` / `onTick`
 	/// without blocking `runRoomLoop`.
-	pub fun RequestHandoff(self, roomId: I64, playerId: I64, nextHostAddr: String, nextRoomId: I64, nextToken: String) -> Bool {
+	pub fun RequestHandoff(
+		self,
+		roomId: I64,
+		playerId: I64,
+		nextHostAddr: String,
+		nextRoomId: I64,
+		nextToken: String,
+	) -> Bool {
 		if roomId <= 0 || playerId <= 0 || nextHostAddr.Len() == 0 || nextRoomId <= 0 || nextToken.Len() == 0 {
 			return false
 		}
 		let cmdChOpt = box Option[Channel[RoomCmd]].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(r) = st.rooms.Get(roomId) {
 				*cmdChOpt = .Some(r.cmdCh)
 			}
-		})
+		}
 		match *cmdChOpt {
 			.Some(ch) => match ch.TrySend(RoomCmd.Handoff(playerId, nextHostAddr, nextRoomId, nextToken, .None)) {
 				.Ok => true
@@ -349,13 +400,15 @@ def SceneHost {
 	/// Non-blocking broadcast/push to specified bound players in `roomId`, executed
 	/// in FIFO order on the room's goroutine (safe to call from inside `RoomHooks`).
 	pub fun PushToRoomPlayers(self, roomId: I64, playerIds: List[I64], kind: String, body: String) {
-		if roomId <= 0 || playerIds.Len() == 0 || kind.Len() == 0 { return }
+		if roomId <= 0 || playerIds.Len() == 0 || kind.Len() == 0 {
+			return
+		}
 		let cmdChOpt = box Option[Channel[RoomCmd]].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(r) = st.rooms.Get(roomId) {
 				*cmdChOpt = .Some(r.cmdCh)
 			}
-		})
+		}
 		if let .Some(ch) = *cmdChOpt {
 			_ = ch.TrySend(RoomCmd.Push(playerIds, kind + "\n" + body))
 		}
@@ -474,7 +527,9 @@ def SceneHost {
 				}
 			}
 
-			if engine.IsSealed() { break }
+			if engine.IsSealed() {
+				break
+			}
 
 			let nowNs = time.NowNanos()
 			let elapsedMs = (nowNs - lastTickNs) / 1000000
@@ -498,9 +553,9 @@ def SceneHost {
 		// Remove room from active map and close cmdCh BEFORE draining so any
 		// racing servePlayerStream in RedeemTicket gets .Closed on TrySend and
 		// every already-queued Bind is drained and replied to cleanly.
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			_ = st.rooms.Delete(roomId)
-		})
+		}
 		var closeCmdCh = cmdCh
 		closeCmdCh.Close()
 		let sealedErr = core.Error.Rejected("room-sealed", "room already ended")
@@ -549,8 +604,12 @@ def SceneHost {
 			match self.onSettlement(outcome) {
 				.Ok(_) => return
 				.Err(e) => {
-					if !e.IsRetryable() { return }
-					if attempt >= self.cfg.settlementMaxAttempts { return }
+					if !e.IsRetryable() {
+						return
+					}
+					if attempt >= self.cfg.settlementMaxAttempts {
+						return
+					}
 					time.SleepMillis(backoff)
 					backoff *= 2
 					if backoff > 2000 {
@@ -601,11 +660,11 @@ def SceneHost {
 
 		// Verify room exists BEFORE redeeming the single-use scene ticket.
 		let cmdChOpt = box Option[Channel[RoomCmd]].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(r) = st.rooms.Get(roomId) {
 				*cmdChOpt = .Some(r.cmdCh)
 			}
-		})
+		}
 		let cmdCh = match *cmdChOpt {
 			.Some(ch) => ch
 			.None => {
@@ -688,17 +747,19 @@ def SceneHost {
 	/// in Coordinator, stops accepting new reservations, waits for active rooms and
 	/// pending settlements within `drainTimeoutMs`, closes server, and removes host.
 	pub fun Drain(self) {
-		if !(*self.stopping).CompareExchange(false, true) { return }
+		if !(*self.stopping).CompareExchange(false, true) {
+			return
+		}
 		self.health.StartDrain()
 		let activeCmds: List[Channel[RoomCmd]] = []
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			st.draining = true
 			let emptyRes: Map[I64, PendingReservation] = [:]
 			st.reservations = emptyRes
 			for r in st.rooms.Values() {
 				activeCmds.Push(r.cmdCh)
 			}
-		})
+		}
 		_ = self.publishHostInfo(true)
 		_ = self.stopHbCh.TrySend(1)
 

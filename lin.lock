@@ -4,17 +4,17 @@ version = 1
 [[package]]
 name = "mongo"
 git = "https://github.com/lin-community/mongo.git"
-requested = "version:^0.1.0"
-rev = "82be2722bef22a05197e63dec6b9f111efe5481c"
+requested = "version:^0.1.1"
+rev = "b8b41a2dc25c53a7260a01a9062e968cae7900b3"
 pkg = "lin-community/mongo"
-version = "0.1.0"
+version = "0.1.1"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "redis"
 git = "https://github.com/lin-community/redis.git"
-requested = "version:^0.1.0"
-rev = "46335ca87e5ad96ce493aa98e5613edce358bc33"
+requested = "version:^0.2.2"
+rev = "6d2b4959579d986000ce28d21c1abcf23168ce19"
 pkg = "lin-community/redis"
-version = "0.1.0"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"

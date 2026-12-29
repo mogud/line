@@ -117,7 +117,9 @@ def LogicRegistry {
 			.None => return .Err(Error.Invalid("unknown-query", "unregistered query: " + name))
 		}
 		let raw = try spec.participants(actorId, payload)
-		if raw.Len() == 0 { return .Ok([]) }
+		if raw.Len() == 0 {
+			return .Ok([])
+		}
 		ValidateParticipants(raw)
 	}
 

@@ -28,7 +28,8 @@ pub struct ProbeServer {
 }
 
 fun FormatProbeResponse(status: String, body: String) -> String {
-	"HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " + body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
+	"HTTP/1.1 " + status + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: " +
+		body.Len().ToString() + "\r\nConnection: close\r\n\r\n" + body
 }
 
 fun ParseRequestTarget(req: String) -> String {
@@ -119,7 +120,9 @@ def ProbeServer {
 					}
 				}
 				.Err(_) => {
-					if (*self.stopping).Load() { return }
+					if (*self.stopping).Load() {
+						return
+					}
 				}
 			}
 		}
@@ -137,7 +140,9 @@ def ProbeServer {
 			.Ok(got) => got
 			.Err(_) => return
 		}
-		if n <= 0 { return }
+		if n <= 0 {
+			return
+		}
 		let req = String.FromBytes(buf.AsSlice())
 		let target = ParseRequestTarget(req)
 		let resp = if target == "/healthz" {
@@ -162,7 +167,7 @@ def ProbeServer {
 	pub fun Close(self) {
 		(*self.stopping).Store(true)
 		if (*self.listenerClosed).CompareExchange(false, true) {
-			self.closeMu.With((slot) => {
+			self.closeMu.With { slot =>
 				match *slot {
 					.Some(l) => {
 						var raw = l
@@ -170,7 +175,7 @@ def ProbeServer {
 					}
 					.None => {}
 				}
-			})
+			}
 			self.closeMu.Set(.None)
 		}
 		_ = <-self.acceptDone

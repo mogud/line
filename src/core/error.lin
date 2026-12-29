@@ -78,7 +78,9 @@ def Error {
 
 def Error: ToString {
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return self.kind.ToString() + ":" + self.code }
+		if self.message.Len() == 0 {
+			return self.kind.ToString() + ":" + self.code
+		}
 		self.kind.ToString() + ":" + self.code + " (" + self.message + ")"
 	}
 }

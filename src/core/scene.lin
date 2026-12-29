@@ -161,7 +161,9 @@ def RoomEngine {
 		if seat.bindEpoch != bindEpoch || !seat.connected {
 			return .Err(Error.Rejected("stale-binding", "connection replaced or unbound"))
 		}
-		if seq <= seat.ackSeq { return .Ok(.None) }
+		if seq <= seat.ackSeq {
+			return .Ok(.None)
+		}
 		if seq != seat.ackSeq + 1 {
 			return .Err(Error.Invalid("sequence-gap", "expected seq " + (seat.ackSeq + 1).ToString()))
 		}
@@ -187,7 +189,9 @@ def RoomEngine {
 
 	/// Advances room simulation by `deltaMs`. Seals automatically on outcome or timeout.
 	pub fun Step(var self, deltaMs: I64) -> ?RoomOutcome {
-		if self.sealed { return self.outcome }
+		if self.sealed {
+			return self.outcome
+		}
 		if deltaMs > 0 {
 			self.elapsedMs += deltaMs
 		}

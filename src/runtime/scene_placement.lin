@@ -109,7 +109,7 @@ def ScenePlacement {
 		let chosenOpt = box Option[SceneHostInfo].None
 		let dupErr = box Option[core.Error].None
 
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			PruneExpiredLocked(st, nowNs)
 			if let .Some(_) = st.holds.Get(roomId) {
 				*dupErr = .Some(core.Error.Invalid("room-already-reserved", "room already has an active hold"))
@@ -117,10 +117,14 @@ def ScenePlacement {
 			}
 			var bestLoad: I64 = -1
 			for h in hosts {
-				if h.draining || h.maxRooms <= 0 { continue }
+				if h.draining || h.maxRooms <= 0 {
+					continue
+				}
 				let opt = st.optimisticLoad.Get(h.hostId) ?? 0
 				let effective = h.activeRooms + opt
-				if effective >= h.maxRooms { continue }
+				if effective >= h.maxRooms {
+					continue
+				}
 				if bestLoad < 0 || effective < bestLoad {
 					bestLoad = effective
 					*chosenOpt = .Some(h)
@@ -139,7 +143,7 @@ def ScenePlacement {
 					activated: false
 				})
 			}
-		})
+		}
 
 		if let .Some(e) = *dupErr {
 			return .Err(e)
@@ -176,7 +180,7 @@ def ScenePlacement {
 		let holdOpt = box Option[LocalHold].None
 		let errOpt = box Option[core.Error].None
 
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			PruneExpiredLocked(st, nowNs)
 			match st.holds.Get(roomId) {
 				.Some(h) => {
@@ -190,7 +194,7 @@ def ScenePlacement {
 					*errOpt = .Some(core.Error.Rejected("reservation-expired", "room reservation missing or expired"))
 				}
 			}
-		})
+		}
 
 		if let .Some(e) = *errOpt {
 			return .Err(e)
@@ -205,24 +209,28 @@ def ScenePlacement {
 		let tickets: Map[I64, String] = [:]
 		for pid in hold.players {
 			let seq = box 0
-			self.mu.With((st) => {
+			self.mu.With { st =>
 				*seq = st.nextTokenSeq
 				st.nextTokenSeq += 1
-			})
-			let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + pid.ToString() + ":" + (*seq).ToString()
-			try self.coord.IssueTicket(TicketRecord{
-				token: token
-				kind: "scene"
-				playerId: pid
-				targetId: roomId
-				targetAddr: hold.host.advertiseAddr
-				meta: hold.hostId
-			}, self.cfg.ticketTtlMs)
+			}
+			let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + pid.ToString() + ":" +
+				(*seq).ToString()
+			try self.coord.IssueTicket(
+				TicketRecord{
+					token: token
+					kind: "scene"
+					playerId: pid
+					targetId: roomId
+					targetAddr: hold.host.advertiseAddr
+					meta: hold.hostId
+				},
+				self.cfg.ticketTtlMs,
+			)
 			tickets.Set(pid, token)
 		}
 
 		// Remove hold and release optimistic increment (host heartbeat now reflects activeRooms).
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(h) = st.holds.Get(roomId) {
 				_ = st.holds.Delete(roomId)
 				let cur = st.optimisticLoad.Get(h.hostId) ?? 0
@@ -232,7 +240,7 @@ def ScenePlacement {
 					st.optimisticLoad.Set(h.hostId, cur - 1)
 				}
 			}
-		})
+		}
 
 		.Ok(ActivatedRoom{
 			roomId: roomId
@@ -257,25 +265,29 @@ def ScenePlacement {
 			return .Err(core.Error.Invalid("reissue-ticket", "roomId > 0, playerId > 0, non-empty advertiseAddr required"))
 		}
 		let seq = box 0
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			*seq = st.nextTokenSeq
 			st.nextTokenSeq += 1
-		})
-		let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + playerId.ToString() + ":" + (*seq).ToString()
-		try self.coord.IssueTicket(TicketRecord{
-			token: token
-			kind: "scene"
-			playerId: playerId
-			targetId: roomId
-			targetAddr: advertiseAddr
-			meta: "reconnect"
-		}, self.cfg.ticketTtlMs)
+		}
+		let token = "scene:" + self.cfg.nodeId + ":" + roomId.ToString() + ":" + playerId.ToString() + ":" +
+			(*seq).ToString()
+		try self.coord.IssueTicket(
+			TicketRecord{
+				token: token
+				kind: "scene"
+				playerId: playerId
+				targetId: roomId
+				targetAddr: advertiseAddr
+				meta: "reconnect"
+			},
+			self.cfg.ticketTtlMs,
+		)
 		.Ok(token)
 	}
 
 	fun removeHold(self, roomId: I64) -> ?LocalHold {
 		let removed = box Option[LocalHold].None
-		self.mu.With((st) => {
+		self.mu.With { st =>
 			if let .Some(h) = st.holds.Get(roomId) {
 				*removed = .Some(h)
 				_ = st.holds.Delete(roomId)
@@ -288,7 +300,7 @@ def ScenePlacement {
 					}
 				}
 			}
-		})
+		}
 		*removed
 	}
 }

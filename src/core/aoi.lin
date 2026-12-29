@@ -31,16 +31,14 @@ pub struct AoiGrid {
 fun FloorDiv(v: I64, d: I64) -> I64 {
 	let q = v / d
 	let r = v % d
-	if r < 0 { return q - 1 }
+	if r < 0 {
+		return q - 1
+	}
 	q
 }
 
 fun AbsI64(v: I64) -> I64 {
-	if v < 0 {
-		-v
-	} else {
-		v
-	}
+	if v < 0 { -v } else { v }
 }
 
 fun InRange(tx: I64, ty: I64, cx: I64, cy: I64, r: I64) -> Bool {
@@ -50,9 +48,9 @@ fun InRange(tx: I64, ty: I64, cx: I64, cy: I64, r: I64) -> Bool {
 /// Packs signed 32-bit cell coordinates `(cx, cy)` into a single `I64` map key
 /// with zero heap/string allocation.
 fun CellKey(cx: I64, cy: I64) -> I64 {
-	let ux = cx as U64 & 0xFFFFFFFF as U64
-	let uy = cy as U64 & 0xFFFFFFFF as U64
-	(ux << 32 as U64 | uy) as I64
+	let ux = (cx as U64) & (0xFFFFFFFF as U64)
+	let uy = (cy as U64) & (0xFFFFFFFF as U64)
+	((ux << (32 as U64)) | uy) as I64
 }
 
 def AoiGrid {
@@ -98,7 +96,7 @@ def AoiGrid {
 		let key = CellKey(cx, cy)
 		match self.cells.Get(key) {
 			.Some(list) => {
-				var bucket = list
+				let bucket = list
 				bucket.Push(id)
 				self.cells.Set(key, bucket)
 			}
@@ -114,7 +112,7 @@ def AoiGrid {
 		match self.cells.Get(key) {
 			.None => return
 			.Some(list) => {
-				var bucket = list
+				let bucket = list
 				let n = bucket.Len()
 				var idx = -1
 				var i = 0
@@ -125,7 +123,9 @@ def AoiGrid {
 					}
 					i += 1
 				}
-				if idx < 0 { return }
+				if idx < 0 {
+					return
+				}
 				let last = n - 1
 				if idx != last {
 					bucket.Swap(idx, last)
@@ -143,7 +143,7 @@ def AoiGrid {
 	fun AppendCellEntities(self, cx: I64, cy: I64, excludeId: I64, hasExclude: Bool, out: List[I64]) {
 		let key = CellKey(cx, cy)
 		if let .Some(bucket) = self.cells.Get(key) {
-			var list = out
+			let list = out
 			for eid in bucket {
 				if !hasExclude || eid != excludeId {
 					list.Push(eid)
@@ -153,7 +153,7 @@ def AoiGrid {
 	}
 
 	fun CollectAroundCell(self, cx: I64, cy: I64, excludeId: I64, hasExclude: Bool) -> List[I64] {
-		var out: List[I64] = []
+		let out: List[I64] = []
 		let r = self.radiusCells
 		var dx = -r
 		for dx <= r {
@@ -171,7 +171,9 @@ def AoiGrid {
 	/// Inserts entity `id` at `(x, y)` and returns neighbors visible to it in `entered`.
 	/// If `id` is already present in the grid, delegates cleanly to `Move`.
 	pub fun Enter(var self, id: I64, x: I64, y: I64) -> AoiDiff {
-		if self.entities.Has(id) { return self.Move(id, x, y) }
+		if self.entities.Has(id) {
+			return self.Move(id, x, y)
+		}
 		let cx = FloorDiv(x, self.cellSize)
 		let cy = FloorDiv(y, self.cellSize)
 		self.entities.Set(id, AoiEntity{
@@ -217,9 +219,9 @@ def AoiGrid {
 			cy: newCy
 		})
 
-		var entered: List[I64] = []
-		var left: List[I64] = []
-		var stay: List[I64] = []
+		let entered: List[I64] = []
+		let left: List[I64] = []
+		let stay: List[I64] = []
 		let r = self.radiusCells
 
 		var dx = -r

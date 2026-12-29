@@ -61,12 +61,36 @@ def LinkOptions {
 
 fun NormalizeLinkOptions(opts: LinkOptions) -> LinkOptions {
 	LinkOptions{
-		maxStreams: if opts.maxStreams < 1 { DEFAULT_MAX_STREAMS } else { opts.maxStreams }
-		streamRecvCap: if opts.streamRecvCap < 1 { DEFAULT_STREAM_RECV_CAP } else { opts.streamRecvCap }
-		streamSendCap: if opts.streamSendCap < 1 { DEFAULT_STREAM_SEND_CAP } else { opts.streamSendCap }
-		acceptCap: if opts.acceptCap < 1 { DEFAULT_ACCEPT_CAP } else { opts.acceptCap }
-		pingIntervalMs: if opts.pingIntervalMs < 0 { 0 } else { opts.pingIntervalMs }
-		pingTimeoutMs: if opts.pingTimeoutMs < 1 { DEFAULT_PING_TIMEOUT_MS } else { opts.pingTimeoutMs }
+		maxStreams: if opts.maxStreams < 1 {
+			DEFAULT_MAX_STREAMS
+		} else {
+			opts.maxStreams
+		}
+		streamRecvCap: if opts.streamRecvCap < 1 {
+			DEFAULT_STREAM_RECV_CAP
+		} else {
+			opts.streamRecvCap
+		}
+		streamSendCap: if opts.streamSendCap < 1 {
+			DEFAULT_STREAM_SEND_CAP
+		} else {
+			opts.streamSendCap
+		}
+		acceptCap: if opts.acceptCap < 1 {
+			DEFAULT_ACCEPT_CAP
+		} else {
+			opts.acceptCap
+		}
+		pingIntervalMs: if opts.pingIntervalMs < 0 {
+			0
+		} else {
+			opts.pingIntervalMs
+		}
+		pingTimeoutMs: if opts.pingTimeoutMs < 1 {
+			DEFAULT_PING_TIMEOUT_MS
+		} else {
+			opts.pingTimeoutMs
+		}
 	}
 }
 
@@ -246,11 +270,11 @@ def Link {
 
 	pub fun Stats(self) -> LinkStats {
 		let out = box LinkStats{ activeStreams: 0; pendingOutFrames: 0; droppedSlowStreams: 0 }
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			out.activeStreams = st.streams.Len()
 			out.pendingOutFrames = st.outQueue.Len() - st.outHead
 			out.droppedSlowStreams = st.droppedSlowStreams
-		})
+		}
 		*out
 	}
 
@@ -266,7 +290,7 @@ def Link {
 		let outStream: ^?Stream = box Option[Stream].None
 		let outErr: ^?core.Error = box Option[core.Error].None
 
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			if (*self.closed).Load() {
 				*outErr = .Some(core.Error.Retryable("link-closed", "mux link is closed"))
 				return
@@ -295,7 +319,7 @@ def Link {
 				closed: closedFlag
 				link: self
 			})
-		})
+		}
 
 		match *outErr {
 			.Some(e) => .Err(e)
@@ -319,12 +343,16 @@ def Link {
 		if (*self.closed).Load() {
 			return .Err(core.Error.Retryable("link-closed", "mux link is closed"))
 		}
-		let limitMs = if timeoutMs > 0 { timeoutMs } else { self.opts.pingTimeoutMs }
+		let limitMs = if timeoutMs > 0 {
+			timeoutMs
+		} else {
+			self.opts.pingTimeoutMs
+		}
 		let pongCh = Channel[I64].New(1)
 		let pingId = box 0
 		let closedErr = box false
 
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			if (*self.closed).Load() {
 				*closedErr = true
 				return
@@ -333,7 +361,7 @@ def Link {
 			*pingId = st.nextPingId
 			st.pings.Set(*pingId, pongCh)
 			EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_PING; id: *pingId; body: "" })
-		})
+		}
 
 		if *closedErr {
 			return .Err(core.Error.Retryable("link-closed", "mux link is closed"))
@@ -349,7 +377,9 @@ def Link {
 			}
 			let elapsedMs = time.ElapsedNanos(start) / 1000000
 			let left = limitMs - elapsedMs
-			if left <= 0 { break }
+			if left <= 0 {
+				break
+			}
 			let wait = if left < delay { left } else { delay }
 			time.SleepMillis(wait)
 			if delay < 10 {
@@ -366,22 +396,24 @@ def Link {
 			.Closed => return .Err(core.Error.Retryable("link-closed", "mux link closed while waiting for pong"))
 			.Empty => {}
 		}
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			_ = st.pings.Delete(*pingId)
-		})
+		}
 		.Err(core.Error.Retryable("ping-timeout", "heartbeat pong timeout"))
 	}
 
 	/// Closes the link, underlying `Conn`, and all active streams (idempotent, non-blocking).
 	pub fun Close(self) {
-		if !(*self.closed).CompareExchange(false, true) { return }
+		if !(*self.closed).CompareExchange(false, true) {
+			return
+		}
 		self.conn.Close()
 		var wake = self.outWake
 		wake.Close()
 		var acc = self.acceptCh
 		acc.Close()
 
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			for entry in st.streams.Values() {
 				CloseEntryChannel(entry)
 			}
@@ -393,7 +425,7 @@ def Link {
 			st.pings = [:]
 			st.outQueue = []
 			st.outHead = 0
-		})
+		}
 	}
 
 	/// Waits for all background link loops (read, write, heartbeat) to exit after `Close()`.
@@ -403,7 +435,7 @@ def Link {
 
 	fun SendStreamData(self, id: I64, body: String) -> Unit ! core.Error {
 		let outErr: ^?core.Error = box Option[core.Error].None
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			if (*self.closed).Load() {
 				*outErr = .Some(core.Error.Retryable("link-closed", "mux link is closed"))
 				return
@@ -426,7 +458,7 @@ def Link {
 					EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_DATA; id: id; body: body })
 				}
 			}
-		})
+		}
 		match *outErr {
 			.Some(e) => .Err(e)
 			.None => .Ok(.())
@@ -436,24 +468,28 @@ def Link {
 	/// Atomically removes the stream, closes its recv channel, and enqueues `-`
 	/// under `stateMu` so a subsequent `OpenStream` (`+`) can NEVER overtake `-`.
 	fun CloseStream(self, id: I64, reason: String) {
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			match st.streams.Get(id) {
 				.None => return
 				.Some(entry) => {
 					_ = st.streams.Delete(id)
 					CloseEntryChannel(entry)
 					if !(*self.closed).Load() {
-						let safeReason = if reason.Len() > 128 { reason.Slice(0, 128) } else { reason }
+						let safeReason = if reason.Len() > 128 {
+							reason.Slice(0, 128)
+						} else {
+							reason
+						}
 						EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_CLOSE; id: id; body: safeReason })
 					}
 				}
 			}
-		})
+		}
 	}
 
 	fun DequeueBatch(self) -> List[core.Frame] {
 		let batch: List[core.Frame] = []
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			var count = 0
 			for st.outHead < st.outQueue.Len() && count < WRITE_BATCH_MAX {
 				let f = st.outQueue[st.outHead]
@@ -482,7 +518,7 @@ def Link {
 				st.outQueue = rem
 				st.outHead = 0
 			}
-		})
+		}
 		batch
 	}
 
@@ -541,26 +577,32 @@ def Link {
 			} else if frame.kind == MUX_CLOSE {
 				self.HandleCloseFrame(frame)
 			} else if frame.kind == MUX_PING {
-				self.stateMu.With((st) => {
+				self.stateMu.With { st =>
 					if !(*self.closed).Load() {
-						EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_PONG; id: frame.id; body: frame.body })
+						EnqueueFrameLocked(
+							st,
+							self.outWake,
+							core.Frame{ kind: MUX_PONG; id: frame.id; body: frame.body },
+						)
 					}
-				})
+				}
 			} else if frame.kind == MUX_PONG {
-				self.stateMu.With((st) => {
+				self.stateMu.With { st =>
 					if let .Some(ch) = st.pings.Get(frame.id) {
 						_ = st.pings.Delete(frame.id)
 						_ = ch.TrySend(1)
 					}
-				})
+				}
 			}
 		}
 	}
 
 	fun HandleOpenFrame(self, frame: core.Frame) {
 		let created: ^?Stream = box Option[Stream].None
-		self.stateMu.With((st) => {
-			if (*self.closed).Load() { return }
+		self.stateMu.With { st =>
+			if (*self.closed).Load() {
+				return
+			}
 			if st.streams.Has(frame.id) || st.streams.Len() >= self.opts.maxStreams {
 				EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_CLOSE; id: frame.id; body: "max-streams" })
 				return
@@ -581,24 +623,30 @@ def Link {
 				closed: closedFlag
 				link: self
 			}
-			// Non-blocking delivery to acceptCh so a stalled acceptor cannot block readLoop.
 			match self.acceptCh.TrySend(stream) {
+				// Non-blocking delivery to acceptCh so a stalled acceptor cannot block readLoop.
 				.Ok => {
 					st.streams.Set(frame.id, entry)
 					*created = .Some(stream)
 				}
 				_ => {
 					CloseEntryChannel(entry)
-					EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_CLOSE; id: frame.id; body: "accept-full" })
+					EnqueueFrameLocked(
+						st,
+						self.outWake,
+						core.Frame{ kind: MUX_CLOSE; id: frame.id; body: "accept-full" },
+					)
 				}
 			}
-		})
+		}
 		_ = *created
 	}
 
 	fun HandleDataFrame(self, frame: core.Frame) {
-		self.stateMu.With((st) => {
-			if (*self.closed).Load() { return }
+		self.stateMu.With { st =>
+			if (*self.closed).Load() {
+				return
+			}
 			match st.streams.Get(frame.id) {
 				.None => return
 				.Some(entry) => {
@@ -610,7 +658,11 @@ def Link {
 							_ = st.streams.Delete(frame.id)
 							st.droppedSlowStreams += 1
 							CloseEntryChannel(entry)
-							EnqueueFrameLocked(st, self.outWake, core.Frame{ kind: MUX_CLOSE; id: frame.id; body: "slow-consumer" })
+							EnqueueFrameLocked(
+								st,
+								self.outWake,
+								core.Frame{ kind: MUX_CLOSE; id: frame.id; body: "slow-consumer" },
+							)
 						}
 						.Closed => {
 							_ = st.streams.Delete(frame.id)
@@ -618,16 +670,16 @@ def Link {
 					}
 				}
 			}
-		})
+		}
 	}
 
 	fun HandleCloseFrame(self, frame: core.Frame) {
-		self.stateMu.With((st) => {
+		self.stateMu.With { st =>
 			if let .Some(entry) = st.streams.Get(frame.id) {
 				_ = st.streams.Delete(frame.id)
 				CloseEntryChannel(entry)
 			}
-		})
+		}
 	}
 
 	fun HeartbeatLoop(self) {
@@ -636,11 +688,17 @@ def Link {
 		for !(*self.closed).Load() {
 			var slept = 0
 			for slept < interval && !(*self.closed).Load() {
-				let step = if interval - slept > 50 { 50 } else { interval - slept }
+				let step = if interval - slept > 50 {
+					50
+				} else {
+					interval - slept
+				}
 				time.SleepMillis(step)
 				slept += step
 			}
-			if (*self.closed).Load() { return }
+			if (*self.closed).Load() {
+				return
+			}
 			match self.Ping(timeout) {
 				.Ok(_) => {}
 				.Err(_) => {
