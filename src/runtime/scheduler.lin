@@ -10,7 +10,7 @@ import line.core
 import std.sync
 import std.time
 
-pub type DrainHook = () -> Unit
+pub alias DrainHook = () -> Unit
 
 struct JobResult {
 	ok: Bool

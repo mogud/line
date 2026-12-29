@@ -20,10 +20,10 @@ import std.sync
 import std.time
 
 /// Factory creating a business-specific `core.RoomEngine` for an activated reservation.
-pub type RoomFactory = (RoomReservation) -> core.RoomEngine ! core.Error
+pub alias RoomFactory = (RoomReservation) -> core.RoomEngine ! core.Error
 
 /// Callback delivering a sealed `core.RoomOutcome` back to out-of-game logic (idempotent).
-pub type SettlementCallback = (core.RoomOutcome) -> Unit ! core.Error
+pub alias SettlementCallback = (core.RoomOutcome) -> Unit ! core.Error
 
 enum RoomCmd {
 	Bind(I64, transport.Stream, Channel[RoomBindReply])

@@ -12,7 +12,7 @@ import line.core
 /// entity snapshots. Returns the command reply string on success, or a
 /// `core.Error` (`ErrorKind.Rejected` commits a rejected receipt; all other
 /// errors abort without committing).
-pub type TxRunner = (^core.TxContext) -> String ! core.Error
+pub alias TxRunner = (^core.TxContext) -> String ! core.Error
 
 /// Result of `Store.ExecuteTx`, carrying the committed/replayed receipt and
 /// any `core.PlayerEvent`s persisted atomically with that receipt so crash

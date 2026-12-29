@@ -3,11 +3,11 @@
 //! Business code registers pure handlers here; the framework handles
 //! queueing, fencing, idempotency, transaction loading, and atomic commit.
 
-pub type ParticipantResolver = (I64, String) -> List[EntityKey] ! Error
-pub type CommandHandler = (^TxContext, I64, String) -> String ! Error
-pub type EventHandler = (^TxContext, I64, String) -> Unit ! Error
-pub type QueryHandler = (^TxContext, I64, String) -> String ! Error
-pub type ActionHandler = (I64, String) -> String ! Error
+pub alias ParticipantResolver = (I64, String) -> List[EntityKey] ! Error
+pub alias CommandHandler = (^TxContext, I64, String) -> String ! Error
+pub alias EventHandler = (^TxContext, I64, String) -> Unit ! Error
+pub alias QueryHandler = (^TxContext, I64, String) -> String ! Error
+pub alias ActionHandler = (I64, String) -> String ! Error
 
 pub struct CommandSpec {
 	pub name: String

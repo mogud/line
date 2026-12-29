@@ -10,9 +10,9 @@
 
 import line.core
 
-pub type KickCallback = () -> Unit
-pub type PushCallback = (core.Frame) -> Bool
-pub type DisconnectCallback = (I64, I64) -> Unit
+pub alias KickCallback = () -> Unit
+pub alias PushCallback = (core.Frame) -> Bool
+pub alias DisconnectCallback = (I64, I64) -> Unit
 
 /// Handle returned on successful login, used to detach or verify ownership.
 pub struct SessionHandle {
